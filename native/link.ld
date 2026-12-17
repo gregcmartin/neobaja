@@ -4,7 +4,7 @@ ENTRY(ng_user_entry)
 
 MEMORY
 {
-    ROM (rx)  : ORIGIN = 0x000000, LENGTH = 512K
+    ROM (rx)  : ORIGIN = 0x000000, LENGTH = 1024K
     RAM (rwx) : ORIGIN = 0x100000, LENGTH = 60K
 }
 
@@ -77,7 +77,7 @@ SECTIONS
     ASSERT(SIZEOF(.telemetry) <= 0x40, "Forge68 telemetry exceeds its stable ABI window")
     ASSERT(SIZEOF(.game_telemetry) == 0x40, "BAJANEW telemetry must be exactly 64 bytes")
     ASSERT(SIZEOF(.save) == 0x200, "BIOS work-backup area must be exactly 512 bytes")
-    ASSERT(__rom_end <= 0x080000, "P-ROM content exceeds the 512 KiB carrier")
+    ASSERT(__rom_end <= 0x100000, "P-ROM content exceeds the fixed 1 MiB window")
     ASSERT(__bss_end <= 0x10EF00, "68K RAM overlaps persistent crash record")
     ASSERT(SIZEOF(.crash) <= 0x100, "persistent crash record exceeds reserved page")
 }

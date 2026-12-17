@@ -21,7 +21,10 @@
 #define BAJA_ROAD_BANDS 19
 /* Screen pixels per world unit at the player's berth, 8.8 fixed, and how far
  * across the road the camera follows the player, in 256ths. */
-#define BAJA_PLAYER_SCALE_Q8 14182
+#define BAJA_PLAYER_SCALE_Q8 10240
+#define BAJA_CAMERA_GAP (4 * BAJA_FP_ONE)
+#define BAJA_BOOST_FULL 240u
+#define BAJA_BOOST_TICKS(driver) ((driver) == BAJA_DRIVER_MAX ? 126u : 108u)
 #define BAJA_CAMERA_TRACK_Q8 154
 
 #if defined(__GNUC__)
@@ -42,6 +45,11 @@ typedef enum BajaPhase {
     BAJA_PHASE_FINISHED
 } BajaPhase;
 
+typedef enum BajaStage {
+    BAJA_ENSENADA, BAJA_GUADALUPE, BAJA_OJOS_NEGROS, BAJA_SAN_FELIPE,
+    BAJA_STAGE_COUNT
+} BajaStage;
+
 typedef enum BajaDriver {
     BAJA_DRIVER_MAX = 0,
     BAJA_DRIVER_CRUZ = 1
@@ -58,7 +66,10 @@ enum BajaInput {
     BAJA_INPUT_RIGHT = 1u << 1,
     BAJA_INPUT_THROTTLE = 1u << 2,
     BAJA_INPUT_BRAKE = 1u << 3,
-    BAJA_INPUT_START = 1u << 4
+    BAJA_INPUT_START = 1u << 4,
+    BAJA_INPUT_BOOST = 1u << 5,
+    BAJA_INPUT_UP = 1u << 6,
+    BAJA_INPUT_DOWN = 1u << 7
 };
 
 /* Scenery kinds are gameplay-visible because the course owns their world
@@ -84,6 +95,15 @@ typedef enum BajaSceneryKind {
     BAJA_SCENERY_BOULDERS,
     BAJA_SCENERY_PIT_TENT,
     BAJA_SCENERY_CROWD_BIG,
+    BAJA_SCENERY_VINES,
+    BAJA_SCENERY_CYPRESS,
+    BAJA_SCENERY_PINE,
+    BAJA_SCENERY_BEACON,
+    BAJA_SCENERY_YUCCA,
+    BAJA_SCENERY_VALLE_SIGN,
+    BAJA_SCENERY_OJOS_SIGN,
+    BAJA_SCENERY_FELIPE_SIGN,
+    BAJA_SCENERY_SPLIT,
     BAJA_SCENERY_KINDS
 } BajaSceneryKind;
 
@@ -94,6 +114,7 @@ typedef struct BajaTrack {
     BajaFp grade[BAJA_TRACK_SEGMENTS];
     BajaFp segment_length;
     BajaFp total_length;
+    uint8_t note[BAJA_TRACK_SEGMENTS];
 } BajaTrack;
 
 typedef struct BajaScenery {
@@ -114,7 +135,8 @@ typedef struct BajaRival {
     uint8_t profile;
     uint8_t was_ahead;
     uint8_t active;
-    uint8_t reserved;
+    uint8_t finished;
+    uint16_t recovery;
 } BajaRival;
 
 typedef struct BajaSim {
@@ -140,6 +162,10 @@ typedef struct BajaSim {
     uint16_t hazard_cooldown;
     uint16_t scenery_cursor;
     uint32_t hazards;
+    BajaServiceHook service_hook;
+    uint32_t leg_times[BAJA_STAGE_COUNT];
+    uint8_t leg_places[BAJA_STAGE_COUNT];
+    uint8_t stage;
     uint8_t phase;
     uint8_t driver;
     uint8_t surface;
@@ -152,7 +178,29 @@ typedef struct BajaSim {
     uint8_t hazard_event;
     /* Set on the frame the player leaves the ground over a crest. */
     uint8_t jump_event;
-    uint8_t reserved[2];
+    BajaFp lateral_speed;
+    uint32_t split_frames[3];
+    uint16_t clean_steps;
+    uint8_t boost;
+    uint8_t boost_timer;
+    uint8_t drafting;
+    uint8_t slide;
+    uint8_t paused;
+    uint8_t split_count;
+    uint8_t pass_event;
+    uint8_t landing_event;
+    uint8_t turn; /* 0 straight, 1 left, 2 right, 3/4 sharp, 5 jump */
+    uint8_t launch;
+    uint8_t brake_window;
+    uint8_t boost_window;
+    uint8_t drift_steps;
+    uint8_t exit_boost;
+    uint8_t drift_lock;
+    uint16_t drift_exits;
+    uint16_t clean_passes;
+    uint16_t max_speed; /* 0.16 metres per tick */
+    uint16_t on_road;
+    uint16_t perfect_start;
 } BajaSim;
 
 /* Which props stop a vehicle, which merely slow it, and which are open. */
@@ -173,7 +221,7 @@ typedef struct BajaRoadBand {
     uint8_t height;
     uint8_t phase;
     uint8_t visible;
-    uint8_t reserved;
+    uint8_t shaded;
 } BajaRoadBand;
 
 typedef struct BajaObjectProjection {
@@ -298,6 +346,7 @@ void baja_project_object_in(const BajaSim *sim, const BajaView *view,
                             BajaObjectProjection *projection);
 
 void baja_sim_init(BajaSim *sim);
+void baja_sim_set_stage(BajaSim *sim, uint8_t stage);
 void baja_sim_init_cooperative(BajaSim *sim, BajaServiceHook service_hook);
 void baja_sim_step(BajaSim *sim, uint8_t input);
 void baja_sim_begin_race(BajaSim *sim);

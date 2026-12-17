@@ -41,11 +41,11 @@ ENV_VX, ENV_VY, ENV_K = 740.0, 383.0, 0.78
 TEX_U_SPAN = 2.6
 TEX_LEN_M = 8.0
 TEX_W, TEX_H = 512, 64
-ROAD_PHASES = 2
+ROAD_PHASES = 32
 # Lateral reach of a band strip in road half widths.  Beyond it the static
 # ground layer shows, so this is the trade between streaming verge and the
 # hardware sprite columns the near bands cost.
-STRIP_U_SPAN = 1.75
+STRIP_U_SPAN = 1.90
 # Road pixels further out than this fraction of the half width are verge, and
 # get their own palette entries so the surface phase can stream them.
 VERGE_U = 0.95

@@ -15,6 +15,11 @@
 static uint16_t scripted_input(const BajanewGame *game, uint32_t frame)
 {
     uint16_t input = 0;
+    if (frame >= FRAMES) {
+        if (frame % FRAMES == 0 || frame % FRAMES == 4) return NG_INPUT_START;
+        if (frame % FRAMES == 1) return NG_INPUT_UP;
+        if (frame % FRAMES == 2) return NG_INPUT_DOWN;
+    }
     if (frame == 160U || frame == 180U) return NG_INPUT_START;
     if (frame == 170U) return NG_INPUT_RIGHT;
     if (game->sim.phase != BAJA_PHASE_RACING) return 0;
@@ -34,7 +39,7 @@ int main(void)
 
     ng_platform_early_init();
     bajanew_game_init(&game);
-    for (frame = 0; frame < FRAMES; ++frame) {
+    for (frame = 0; frame < FRAMES * BAJA_STAGE_COUNT; ++frame) {
         uint32_t digest = 2166136261UL;
         uint16_t address;
         uint8_t field;
@@ -47,6 +52,8 @@ int main(void)
             digest ^= ng_host_vram_read(address);
             digest *= 16777619UL;
         }
+        if (frame % FRAMES == FRAMES - 1 &&
+            (game.sim.stage != frame / FRAMES || game.sim.phase != BAJA_PHASE_RACING)) return 2;
         printf("%lu %08lx\n", (unsigned long)frame, (unsigned long)digest);
     }
     return 0;

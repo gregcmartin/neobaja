@@ -54,8 +54,8 @@ local names = {
     [4] = "view + road band projection",
     [5] = "backdrop + road submit",
     [6] = "player place",
-    [7] = "scenery project + queue",
-    [8] = "rivals project + queue",
+    [8] = "scenery project + queue",
+    [7] = "rivals project + queue",
     [9] = "pool draw items",
     [10] = "pool end + renderer flush",
     [11] = "FIX flush",
@@ -97,7 +97,7 @@ stage_tap = manager.machine.devices[":maincpu"].spaces["program"]:install_write_
                 if frame_acc * CLOCK > 400000 then overruns = overruns + 1 end
             end
         end
-        if data == 2 then frame_acc = 0 end
+        if data == 1 then frame_acc = 0 end
         last_time, last_stage = now, data
         if data == 8 then samples = samples + 1 end
     end)

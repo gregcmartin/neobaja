@@ -25,7 +25,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="bajanew-keyboard-") as temp:
         command = [
             args.mame,
-            "puzzledp",
+            "neodrift",
             "-rompath",
             f"{args.rom_dir.resolve()};{args.bios_dir.resolve()}",
             "-bios",
@@ -80,8 +80,8 @@ def main() -> None:
     args.output.write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
     print(
         "MAME KEYBOARD PASS: "
-        f"A={bindings['a']} B={bindings['b']} Start={bindings['start']} "
-        f"Left={bindings['left']} Right={bindings['right']}"
+        f"A={bindings['a']} B={bindings['b']} C={bindings['c']} Start={bindings['start']} "
+        f"Up={bindings['up']} Down={bindings['down']} Left={bindings['left']} Right={bindings['right']}"
     )
 
 

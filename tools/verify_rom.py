@@ -35,14 +35,17 @@ def main() -> None:
     parser.add_argument("--size-tool", default="m68k-elf-size")
     args = parser.parse_args()
 
-    rom = args.rom_dir / "puzzledp.zip"
+    rom = args.rom_dir / "neodrift.zip"
     require(rom.is_file(), "cartridge zip is missing")
     if rom.is_file():
         with zipfile.ZipFile(rom) as archive:
-            names = sorted(archive.namelist())
-        for suffix in ("p1", "s1", "m1", "v1", "c1", "c2"):
-            require(any(n.endswith(suffix) for n in names),
-                    f"cartridge is missing its {suffix.upper()} region")
+            sizes = {"p1": 2048, "s1": 128, "m1": 128, "v1": 2048,
+                     "v2": 2048, "c1": 4096, "c2": 4096}
+            expected = {f"213-{k}.{k}": v * 1024 for k, v in sizes.items()}
+            regions = {item.filename: item.file_size for item in archive.infolist()}
+            require(regions == expected and len(archive.infolist()) == len(sizes),
+                    "unexpected cartridge regions or sizes")
+            require(archive.testzip() is None, "corrupt cartridge region")
 
     assets = json.loads(args.asset_report.read_text(encoding="utf-8"))
     require(assets["c_bytes_used_per_chip"] <= assets["c_bytes_capacity_per_chip"],
@@ -55,15 +58,19 @@ def main() -> None:
                 f"{asset['name']} exceeds fifteen opaque colours")
         palettes.setdefault(asset["palette"], asset["name"])
     require(len(palettes) >= 10, "the scene collapsed onto too few palettes")
-    require(any(a["name"] == "player" and a["frames"] >= 5 for a in assets["assets"]),
-            "the player is missing its steering and airborne poses")
-    road_bands = sum(1 for a in assets["assets"] if a["name"].startswith("road"))
-    require(road_bands >= 6, "the road is missing bands")
+    require(any(a["name"] == "player" and a["frames"] == 60 for a in assets["assets"]),
+            "the player is missing its steering, tread, brake or overdrive frames")
+    roads = [a for a in assets["assets"] if a["name"].startswith("road")]
+    road_bands = len(roads)
+    require(road_bands == 4 * 19 and all(a["frames"] == 32 for a in roads),
+            "all four sets of 19 road bands must each have all 32 travel phases")
     tables = (ROOT / "build/assets/generated/bajanew_assets.c").read_text(encoding="utf-8")
-    palettes = re.findall(r"\{\{([^}]*)\},\s*\{([^}]*)\}\}", tables)
-    require(len(palettes) == road_bands, "every road band needs a palette in both phases")
-    require(any(a.strip() != b.strip() for a, b in palettes),
-            "no road band carries a second surface phase")
+    for table in ("bajanew_road_palette", "bajanew_road_shade"):
+        words = tables.split(table, 1)[1].split("};", 1)[0]
+        pairs = re.findall(r"\{\{([^}]*)\},\s*\{([^}]*)\}\}", words)
+        require(len(pairs) == road_bands, f"{table} needs both phases for every band")
+        require(all(a.strip() != b.strip() for a, b in pairs),
+                f"{table} contains a missing surface phase")
 
     audio = json.loads(args.audio_report.read_text(encoding="utf-8"))
     require(audio["passed"], "audio content report failed")

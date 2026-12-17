@@ -43,7 +43,7 @@ static void test_menus_wait_for_input(void)
 {
     BajaSim sim;
     baja_sim_init(&sim);
-    step_many(&sim, BAJA_INPUT_START | BAJA_INPUT_THROTTLE, 299);
+    step_many(&sim, BAJA_INPUT_START | BAJA_INPUT_THROTTLE, 295);
     REQUIRE(sim.phase == BAJA_PHASE_SPLASH);
     baja_sim_step(&sim, 0);
     REQUIRE(sim.phase == BAJA_PHASE_TITLE);
@@ -60,7 +60,7 @@ static void test_menus_wait_for_input(void)
     REQUIRE(sim.driver == BAJA_DRIVER_CRUZ);
     baja_sim_step(&sim, BAJA_INPUT_START);
     REQUIRE(sim.phase == BAJA_PHASE_COUNTDOWN);
-    step_many(&sim, BAJA_INPUT_THROTTLE, 209);
+    step_many(&sim, BAJA_INPUT_THROTTLE, 179);
     REQUIRE(sim.phase == BAJA_PHASE_COUNTDOWN);
     REQUIRE(sim.speed == 0);
     REQUIRE(sim.player_s == 0);
@@ -138,7 +138,9 @@ static void test_offroad_penalty_is_recoverable(void)
     REQUIRE(dirt.dust_event != 0);
     REQUIRE(dirt.rough_timer > 0);
     /* Steering back returns the player to the road and to road pace. */
-    step_many(&dirt, BAJA_INPUT_THROTTLE | BAJA_INPUT_LEFT, 120);
+    /* Release as soon as the tyres are back on the packed surface. */
+    for (int i = 0; i < 120 && dirt.surface != BAJA_SURFACE_ROAD; ++i)
+        baja_sim_step(&dirt, BAJA_INPUT_THROTTLE | BAJA_INPUT_LEFT);
     REQUIRE(dirt.surface == BAJA_SURFACE_ROAD);
     drive_frames(&dirt, 180);
     REQUIRE(dirt.speed > road.speed / 2);
@@ -349,7 +351,7 @@ static void test_collision_and_non_collision(void)
     BajaSim clear;
     BajaFp before;
 
-    race_at_speed(&hit, 400);
+    race_at_speed(&hit, 110);
     clear = hit;
 
     hit.rivals[0].s = hit.player_s + BAJA_FP_ONE;
@@ -426,7 +428,8 @@ static void test_scenery_sits_off_the_racing_line(void)
         uint8_t kind = sim.scenery[i].kind;
         REQUIRE(kind < BAJA_SCENERY_KINDS);
         /* Gantries stand over the road; everything else stays off it. */
-        if (kind == BAJA_SCENERY_GANTRY_START || kind == BAJA_SCENERY_GANTRY_FINISH) {
+        if (kind == BAJA_SCENERY_GANTRY_START || kind == BAJA_SCENERY_GANTRY_FINISH ||
+            kind == BAJA_SCENERY_SPLIT) {
             REQUIRE(e == 0);
         } else {
             REQUIRE(e > BAJA_FP_ONE || e < -BAJA_FP_ONE);
@@ -553,8 +556,433 @@ static void test_rivals_keep_the_race_alive(void)
     ++checks;
 }
 
+static void test_driver_confirmation_and_pause(void)
+{
+    BajaSim sim;
+    baja_sim_init(&sim);
+    step_many(&sim, 0, 300);
+    baja_sim_step(&sim, BAJA_INPUT_START);
+    baja_sim_step(&sim, BAJA_INPUT_RIGHT);
+    baja_sim_step(&sim, BAJA_INPUT_THROTTLE);
+    REQUIRE(sim.phase == BAJA_PHASE_COUNTDOWN && sim.driver == BAJA_DRIVER_CRUZ);
+    step_many(&sim, 0, 180);
+    REQUIRE(sim.phase == BAJA_PHASE_RACING && sim.speed == 0);
+    step_many(&sim, BAJA_INPUT_THROTTLE, 150);
+    baja_sim_step(&sim, BAJA_INPUT_START);
+    REQUIRE(sim.paused);
+    BajaSim before = sim;
+    step_many(&sim, BAJA_INPUT_THROTTLE | BAJA_INPUT_BOOST | BAJA_INPUT_RIGHT, 200);
+    REQUIRE(sim.player_s == before.player_s && sim.speed == before.speed);
+    REQUIRE(sim.race_frames == before.race_frames);
+    REQUIRE(memcmp(sim.rivals, before.rivals, sizeof(sim.rivals)) == 0);
+    baja_sim_step(&sim, BAJA_INPUT_START);
+    REQUIRE(!sim.paused);
+    baja_sim_step(&sim, 0);
+    REQUIRE(sim.player_s > before.player_s);
+    baja_sim_step(&sim, BAJA_INPUT_START);
+    baja_sim_step(&sim, BAJA_INPUT_BRAKE);
+    REQUIRE(sim.phase == BAJA_PHASE_COUNTDOWN && sim.speed == 0 && sim.player_s == 0);
+    REQUIRE(sim.driver == BAJA_DRIVER_CRUZ);
+    ++checks;
+}
+
+static void test_slipstream_and_boost(void)
+{
+    BajaSim sim, outside;
+    race_at_speed(&sim, 80);
+    sim.boost = 0;
+    sim.rivals[0].s = sim.player_s + baja_fp_from_int(12);
+    sim.rivals[0].e = sim.player_e;
+    sim.rivals[1].active = sim.rivals[2].active = 0;
+    outside = sim;
+    outside.rivals[0].e = BAJA_FP_ONE / 2;
+    step_many(&sim, BAJA_INPUT_THROTTLE, 10);
+    step_many(&outside, BAJA_INPUT_THROTTLE, 10);
+    REQUIRE(sim.drafting && !outside.drafting && sim.boost > outside.boost);
+    sim.rivals[0].active = 0;
+    sim.boost = BAJA_BOOST_FULL;
+    baja_sim_step(&sim, BAJA_INPUT_BOOST);
+    REQUIRE(!sim.boost_timer);
+    baja_sim_step(&sim, BAJA_INPUT_THROTTLE);
+    outside = sim;
+    step_many(&sim, BAJA_INPUT_THROTTLE | BAJA_INPUT_BOOST, 55);
+    step_many(&outside, BAJA_INPUT_THROTTLE, 55);
+    REQUIRE(sim.boost_timer && !sim.boost && sim.speed > outside.speed);
+    REQUIRE(sim.player_s > outside.player_s);
+    baja_sim_step(&sim, BAJA_INPUT_BRAKE);
+    REQUIRE(!sim.boost_timer);
+    baja_sim_begin_race(&sim);
+    sim.boost = BAJA_BOOST_FULL;
+    step_many(&sim, BAJA_INPUT_BOOST | BAJA_INPUT_RIGHT, 60);
+    REQUIRE(sim.speed == 0 && sim.player_s == 0 && sim.player_e == 0);
+    ++checks;
+}
+
+static void test_slide_and_contact_line(void)
+{
+    BajaSim sim, plain;
+    BajaObjectProjection car;
+    race_at_speed(&sim, 106);
+    sim.rivals[0].active = sim.rivals[1].active = sim.rivals[2].active = 0;
+    baja_project_object(&sim, sim.player_s, sim.player_e, &car);
+    REQUIRE(car.visible && car.scale_q8 == BAJA_PLAYER_SCALE_Q8);
+    REQUIRE(car.ground_y >= 201 && car.ground_y <= 207);
+    plain = sim;
+    step_many(&sim, BAJA_INPUT_BRAKE | BAJA_INPUT_RIGHT, 3);
+    step_many(&plain, BAJA_INPUT_RIGHT, 3);
+    REQUIRE(sim.slide && sim.speed < plain.speed);
+    step_many(&sim, BAJA_INPUT_THROTTLE | BAJA_INPUT_RIGHT, 12);
+    step_many(&plain, BAJA_INPUT_THROTTLE | BAJA_INPUT_RIGHT, 12);
+    REQUIRE(sim.player_e > plain.player_e);
+    baja_sim_step(&sim, 0);
+    REQUIRE(!sim.slide);
+    ++checks;
+}
+
+static void test_driver_strengths(void)
+{
+    BajaSim max, cruz;
+    race_at_speed(&max, 95);
+    for (int i = 0; i < BAJA_RIVAL_COUNT; ++i) max.rivals[i].active = 0;
+    max.boost = BAJA_BOOST_FULL;
+    cruz = max;
+    cruz.driver = BAJA_DRIVER_CRUZ;
+    step_many(&max, BAJA_INPUT_THROTTLE | BAJA_INPUT_BOOST, 115);
+    step_many(&cruz, BAJA_INPUT_THROTTLE | BAJA_INPUT_BOOST, 115);
+    REQUIRE(max.boost_timer && !cruz.boost_timer && max.speed > cruz.speed);
+    /* Hold a fixed shoulder line on the opening straight. */
+    max.player_s = 0;
+    max.player_e = BAJA_FP_ONE * 9 / 10;
+    max.lateral_speed = 0;
+    max.boost_timer = 0;
+    cruz = max;
+    cruz.driver = BAJA_DRIVER_CRUZ;
+    step_many(&max, BAJA_INPUT_THROTTLE, 80);
+    step_many(&cruz, BAJA_INPUT_THROTTLE, 80);
+    REQUIRE(max.surface == BAJA_SURFACE_SHOULDER && cruz.surface == max.surface);
+    REQUIRE(cruz.speed > max.speed);
+    ++checks;
+}
+
+static void test_finish_order_and_splits(void)
+{
+    BajaSim sim;
+    race_at_speed(&sim, 0);
+    /* Three rivals still finish ahead of a stationary player. */
+    step_many(&sim, 0, 9000);
+    REQUIRE(!sim.speed && sim.position == 4);
+    for (int i = 0; i < BAJA_RIVAL_COUNT; ++i) REQUIRE(sim.rivals[i].finished);
+    drive_frames(&sim, 8000);
+    REQUIRE(sim.phase == BAJA_PHASE_FINISHED && sim.position == 4);
+    REQUIRE(sim.split_count == 3 && sim.split_frames[0] > 9000);
+    REQUIRE(sim.split_frames[0] < sim.split_frames[1]);
+    REQUIRE(sim.split_frames[1] < sim.split_frames[2]);
+    REQUIRE(sim.split_frames[2] < sim.race_frames);
+    step_many(&sim, 0, 90);
+    baja_sim_step(&sim, BAJA_INPUT_BRAKE);
+    REQUIRE(sim.phase == BAJA_PHASE_SELECT && !sim.split_count);
+    /* Same-tick finishes are settled at the line, before clamping. */
+    for (int behind = 0; behind <= 1; ++behind) {
+        baja_sim_begin_race(&sim);
+        sim.player_s = sim.track.total_length - BAJA_FP_ONE / 3;
+        sim.speed = 3 * BAJA_FP_ONE / 4;
+        sim.rivals[0].s = sim.track.total_length - (behind ? BAJA_FP_ONE / 2 : BAJA_FP_ONE / 6);
+        sim.rivals[0].speed = sim.speed;
+        sim.rivals[1].active = sim.rivals[2].active = 0;
+        baja_sim_step(&sim, BAJA_INPUT_THROTTLE);
+        REQUIRE(sim.phase == BAJA_PHASE_FINISHED);
+        REQUIRE(sim.position == (behind ? 1 : 2));
+    }
+    ++checks;
+}
+
+static void test_course_selection(void)
+{
+    BajaSim sim;
+    baja_sim_init(&sim);
+    step_many(&sim, 0, 300);
+    baja_sim_step(&sim, BAJA_INPUT_START);
+    step_many(&sim, BAJA_INPUT_UP, 900);
+    REQUIRE(sim.phase == BAJA_PHASE_SELECT && sim.stage == BAJA_SAN_FELIPE);
+    baja_sim_step(&sim, BAJA_INPUT_DOWN);
+    REQUIRE(sim.stage == BAJA_ENSENADA);
+    for (unsigned i = 0; i < BAJA_STAGE_COUNT; ++i) {
+        REQUIRE(sim.stage == i);
+        baja_sim_step(&sim, BAJA_INPUT_THROTTLE);
+        step_many(&sim, 0, 240);
+        REQUIRE(sim.phase == BAJA_PHASE_RACING && sim.player_s == 0 && !sim.speed);
+        REQUIRE(sim.track.total_length == baja_fp_from_int(4096));
+        drive_frames(&sim, 150);
+        REQUIRE(sim.player_s > 0);
+        baja_sim_step(&sim, BAJA_INPUT_START);
+        REQUIRE(sim.paused);
+        baja_sim_step(&sim, BAJA_INPUT_UP);
+        REQUIRE(sim.phase == BAJA_PHASE_SELECT && !sim.paused && sim.stage == i);
+        step_many(&sim, 0, 600);
+        REQUIRE(sim.phase == BAJA_PHASE_SELECT && sim.stage == i);
+        baja_sim_step(&sim, BAJA_INPUT_DOWN);
+    }
+    REQUIRE(sim.stage == BAJA_ENSENADA);
+    ++checks;
+}
+
+static void test_tour_progress(void)
+{
+    BajaSim sim;
+    uint32_t times[BAJA_STAGE_COUNT] = {0};
+    int jumps[BAJA_STAGE_COUNT] = {0}, bends[BAJA_STAGE_COUNT] = {0};
+    baja_sim_init(&sim);
+    step_many(&sim, 0, 300);
+    baja_sim_step(&sim, BAJA_INPUT_START);
+    baja_sim_step(&sim, BAJA_INPUT_RIGHT);
+    baja_sim_step(&sim, BAJA_INPUT_THROTTLE);
+    for (unsigned i = 0; i < BAJA_STAGE_COUNT; ++i) {
+        REQUIRE(sim.stage == i && sim.driver == BAJA_DRIVER_CRUZ);
+        REQUIRE(sim.phase == BAJA_PHASE_COUNTDOWN && sim.split_count == 0);
+        for (int k = 0; k < BAJA_TRACK_SEGMENTS; ++k)
+            bends[i] += abs(sim.track.curvature[k]) > 3 * BAJA_FP_ONE / 10;
+        step_many(&sim, 0, 180);
+        for (int k = 0; k < 10000 && sim.phase == BAJA_PHASE_RACING; ++k) {
+            drive_frames(&sim, 1);
+            jumps[i] += sim.jump_event != 0;
+        }
+        REQUIRE(sim.phase == BAJA_PHASE_FINISHED && sim.split_count == 3);
+        REQUIRE(sim.leg_places[i] == sim.position);
+        times[i] = sim.race_frames;
+        REQUIRE(memcmp(times, sim.leg_times, sizeof(times)) == 0);
+        step_many(&sim, BAJA_INPUT_THROTTLE, 300);
+        REQUIRE(sim.phase == BAJA_PHASE_FINISHED && sim.stage == i);
+        if (i == BAJA_GUADALUPE) {
+            baja_sim_step(&sim, BAJA_INPUT_START);
+            REQUIRE(sim.phase == BAJA_PHASE_COUNTDOWN && sim.stage == i);
+            step_many(&sim, 0, 400);
+            drive_frames(&sim, 10000);
+            REQUIRE(sim.phase == BAJA_PHASE_FINISHED && sim.race_frames > times[i]);
+            times[i] = sim.race_frames;
+            REQUIRE(memcmp(times, sim.leg_times, sizeof(times)) == 0);
+        }
+        baja_sim_step(&sim, 0);
+        baja_sim_step(&sim, BAJA_INPUT_THROTTLE);
+    }
+    REQUIRE(sim.phase == BAJA_PHASE_SELECT && sim.stage == BAJA_ENSENADA);
+    REQUIRE(bends[BAJA_GUADALUPE] > bends[BAJA_ENSENADA]);
+    REQUIRE(bends[BAJA_SAN_FELIPE] < bends[BAJA_OJOS_NEGROS]);
+    REQUIRE(jumps[BAJA_OJOS_NEGROS] > jumps[BAJA_ENSENADA]);
+    REQUIRE(jumps[BAJA_SAN_FELIPE] < jumps[BAJA_OJOS_NEGROS]);
+    baja_sim_step(&sim, BAJA_INPUT_UP);
+    baja_sim_step(&sim, BAJA_INPUT_THROTTLE);
+    REQUIRE(sim.stage == BAJA_SAN_FELIPE && sim.phase == BAJA_PHASE_COUNTDOWN);
+    for (unsigned i = 0; i < BAJA_STAGE_COUNT; ++i)
+        REQUIRE(!sim.leg_times[i] && !sim.leg_places[i]);
+    ++checks;
+}
+
+/* Reuse the same line and vary just the boost timing. Both drivers should
+ * have a way to win each race, while straight throttle should lose. */
+static void test_tour_is_winnable(void)
+{
+    BajaSim sim;
+    baja_sim_init(&sim);
+    for (uint8_t stage = 0; stage < BAJA_STAGE_COUNT; ++stage) {
+        baja_sim_set_stage(&sim, stage);
+        for (int driver = 0; driver < 2; ++driver) {
+            sim.driver = (uint8_t)driver;
+            baja_sim_begin_race(&sim);
+            step_many(&sim, BAJA_INPUT_THROTTLE, 10000);
+            REQUIRE(sim.phase == BAJA_PHASE_FINISHED && sim.position == 4);
+            int won = 0;
+            for (int period = 25; period <= 115 && !won; period += 10) {
+                baja_sim_begin_race(&sim);
+                for (int i = 0; i < 10000 && sim.phase == BAJA_PHASE_RACING; ++i) {
+                    uint8_t pad = BAJA_INPUT_THROTTLE;
+                    if (sim.player_e > BAJA_FP_ONE / 16) pad |= BAJA_INPUT_LEFT;
+                    if (sim.player_e < -BAJA_FP_ONE / 16) pad |= BAJA_INPUT_RIGHT;
+                    if (sim.boost == BAJA_BOOST_FULL && i % period == 22) pad |= BAJA_INPUT_BOOST;
+                    baja_sim_step(&sim, pad);
+                }
+                REQUIRE(sim.phase == BAJA_PHASE_FINISHED);
+                won = sim.position == 1;
+            }
+            REQUIRE(won);
+        }
+    }
+    ++checks;
+}
+
+static void test_stage_bonuses(void)
+{
+    BajaSim sim;
+    int draft[BAJA_STAGE_COUNT], slide[BAJA_STAGE_COUNT], landing[BAJA_STAGE_COUNT];
+    int32_t top[BAJA_STAGE_COUNT];
+    baja_sim_init(&sim);
+    for (uint8_t stage = 0; stage < BAJA_STAGE_COUNT; ++stage) {
+        baja_sim_set_stage(&sim, stage);
+        baja_sim_begin_race(&sim);
+        for (int j = 0; j < BAJA_RIVAL_COUNT; ++j) sim.rivals[j].active = 0;
+        step_many(&sim, BAJA_INPUT_THROTTLE, 150);
+        top[stage] = sim.speed;
+        sim.boost = sim.clean_steps = 0;
+        sim.rivals[0].active = 1;
+        sim.rivals[0].s = sim.player_s + baja_fp_from_int(12);
+        sim.rivals[0].e = sim.player_e;
+        baja_sim_step(&sim, BAJA_INPUT_THROTTLE);
+        REQUIRE(sim.drafting);
+        draft[stage] = sim.boost;
+        sim.rivals[0].active = 0;
+        sim.boost = 0;
+        sim.air_timer = 1;
+        baja_sim_step(&sim, BAJA_INPUT_THROTTLE);
+        REQUIRE(sim.landing_event);
+        landing[stage] = sim.boost;
+        sim.boost = 0;
+        sim.track.curvature[sim.player_s >> BAJA_SEGMENT_SHIFT] = BAJA_FP_ONE / 3;
+        baja_sim_step(&sim, BAJA_INPUT_RIGHT | BAJA_INPUT_BRAKE);
+        REQUIRE(sim.slide);
+        slide[stage] = sim.boost;
+    }
+    REQUIRE(top[BAJA_SAN_FELIPE] > top[BAJA_ENSENADA]);
+    REQUIRE(slide[BAJA_ENSENADA] && slide[BAJA_GUADALUPE] == 2 * slide[BAJA_ENSENADA]);
+    REQUIRE(landing[BAJA_OJOS_NEGROS] > landing[BAJA_ENSENADA]);
+    REQUIRE(draft[BAJA_ENSENADA] && draft[BAJA_SAN_FELIPE] == 2 * draft[BAJA_ENSENADA]);
+    ++checks;
+}
+
+static void test_launch_window(void)
+{
+    BajaSim grid, early, timed, released;
+    baja_sim_init(&grid);
+    step_many(&grid, 0, 300);
+    baja_sim_step(&grid, BAJA_INPUT_START);
+    baja_sim_step(&grid, 0);
+    baja_sim_step(&grid, BAJA_INPUT_START);
+    REQUIRE(grid.phase == BAJA_PHASE_COUNTDOWN);
+    early = timed = released = grid;
+    step_many(&early, BAJA_INPUT_THROTTLE, 180);
+    step_many(&timed, 0, 160);
+    step_many(&timed, BAJA_INPUT_THROTTLE, 20);
+    step_many(&released, 0, 160);
+    step_many(&released, BAJA_INPUT_THROTTLE, 15);
+    step_many(&released, 0, 5);
+    REQUIRE(timed.phase == BAJA_PHASE_RACING && timed.perfect_start && timed.launch);
+    REQUIRE(!early.perfect_start && !released.perfect_start);
+    REQUIRE(!timed.speed && !early.speed && !released.speed);
+    REQUIRE(timed.boost > early.boost && released.boost == early.boost);
+    step_many(&early, BAJA_INPUT_THROTTLE, 20);
+    step_many(&timed, BAJA_INPUT_THROTTLE, 20);
+    step_many(&released, 0, 20);
+    REQUIRE(timed.speed > early.speed && early.speed > released.speed);
+    REQUIRE(!released.player_s && !released.speed);
+    baja_sim_step(&timed, BAJA_INPUT_BRAKE);
+    REQUIRE(!timed.launch);
+    ++checks;
+}
+
+static void test_drift_exits(void)
+{
+    BajaSim slide, short_turn, wrong_way, brake;
+    race_at_speed(&slide, 110);
+    for (int j = 0; j < BAJA_RIVAL_COUNT; ++j) slide.rivals[j].active = 0;
+    for (int i = 0; i < BAJA_TRACK_SEGMENTS; ++i)
+        slide.track.curvature[i] = BAJA_FP_ONE / 3;
+    /* Allow the driver to tap B just before turning in. */
+    baja_sim_step(&slide, BAJA_INPUT_BRAKE);
+    step_many(&slide, BAJA_INPUT_THROTTLE, 3);
+    REQUIRE(slide.brake_window && !slide.slide);
+    short_turn = wrong_way = slide;
+    step_many(&slide, BAJA_INPUT_THROTTLE | BAJA_INPUT_RIGHT, 12);
+    step_many(&short_turn, BAJA_INPUT_THROTTLE | BAJA_INPUT_RIGHT, 6);
+    step_many(&wrong_way, BAJA_INPUT_THROTTLE | BAJA_INPUT_LEFT, 12);
+    REQUIRE(slide.slide && slide.drift_steps >= 10 && !wrong_way.drift_steps);
+    brake = slide;
+    baja_sim_step(&slide, BAJA_INPUT_THROTTLE);
+    baja_sim_step(&short_turn, BAJA_INPUT_THROTTLE);
+    baja_sim_step(&wrong_way, BAJA_INPUT_THROTTLE);
+    baja_sim_step(&brake, BAJA_INPUT_BRAKE);
+    REQUIRE(!slide.slide && slide.exit_boost && slide.drift_exits == 1);
+    REQUIRE(!short_turn.exit_boost && !wrong_way.exit_boost && !brake.exit_boost);
+    step_many(&slide, BAJA_INPUT_THROTTLE, 6);
+    REQUIRE(!slide.steer);
+    baja_sim_step(&slide, BAJA_INPUT_BRAKE | BAJA_INPUT_RIGHT);
+    REQUIRE(!slide.slide && !slide.exit_boost);
+    ++checks;
+}
+
+static void test_boost_tap_buffer(void)
+{
+    BajaSim sim, cancel, expired;
+    race_at_speed(&sim, 110);
+    for (int i = 0; i < BAJA_RIVAL_COUNT; ++i) sim.rivals[i].active = 0;
+    sim.boost = BAJA_BOOST_FULL - 20;
+    baja_sim_step(&sim, BAJA_INPUT_THROTTLE | BAJA_INPUT_BOOST);
+    REQUIRE(sim.boost_window && !sim.boost_timer);
+    cancel = expired = sim;
+    step_many(&sim, BAJA_INPUT_THROTTLE, 3);
+    sim.boost = BAJA_BOOST_FULL;
+    baja_sim_step(&sim, BAJA_INPUT_THROTTLE);
+    REQUIRE(sim.boost_timer && !sim.boost && !sim.boost_window);
+    baja_sim_step(&cancel, 0);
+    cancel.boost = BAJA_BOOST_FULL;
+    baja_sim_step(&cancel, BAJA_INPUT_THROTTLE);
+    REQUIRE(!cancel.boost_timer && !cancel.boost_window);
+    step_many(&expired, BAJA_INPUT_THROTTLE | BAJA_INPUT_BOOST, 15);
+    expired.boost = BAJA_BOOST_FULL;
+    baja_sim_step(&expired, BAJA_INPUT_THROTTLE | BAJA_INPUT_BOOST);
+    REQUIRE(!expired.boost_timer && !expired.boost_window);
+    ++checks;
+}
+
+static void test_pace_notes_and_gates(void)
+{
+    BajaSim sim;
+    baja_sim_init(&sim);
+    for (int leg = 0; leg < BAJA_STAGE_COUNT; ++leg) {
+        int gates = 0, left = 0, right = 0, crests = 0;
+        baja_sim_set_stage(&sim, (uint8_t)leg);
+        for (int i = 0; i < BAJA_SCENERY_COUNT; ++i) {
+            if (sim.scenery[i].kind != BAJA_SCENERY_SPLIT) continue;
+            ++gates;
+            REQUIRE(sim.scenery[i].s == baja_fp_from_int(1024 * gates));
+            REQUIRE(!sim.scenery[i].e && !baja_scenery_hazard(sim.scenery[i].kind));
+        }
+        REQUIRE(gates == 3);
+        for (int i = 0; i < BAJA_TRACK_SEGMENTS; ++i) {
+            int note = sim.track.note[i];
+            if (!note) continue;
+            if (note == 5) {
+                int found = 0;
+                for (int j = i + 1; j <= i + 8 && j + 1 < BAJA_TRACK_SEGMENTS; ++j)
+                    if (sim.track.grade[j] > 0 && sim.track.grade[j+1] <= 0) found = 1;
+                REQUIRE(found);
+                ++crests;
+            } else {
+                REQUIRE(note <= 4 && i + 10 < BAJA_TRACK_SEGMENTS);
+                int sign = note % 2 ? -1 : 1;
+                REQUIRE(sim.track.curvature[i+7] * sign > 0 || sim.track.curvature[i+10] * sign > 0);
+                if (sign == -1) ++left;
+                else ++right;
+            }
+        }
+        REQUIRE(left && right);
+        if (leg == BAJA_OJOS_NEGROS) REQUIRE(crests >= 8);
+    }
+    ++checks;
+}
+
 int main(void)
 {
+    test_launch_window();
+    test_drift_exits();
+    test_boost_tap_buffer();
+    test_pace_notes_and_gates();
+    test_tour_is_winnable();
+    test_stage_bonuses();
+    test_course_selection();
+    test_tour_progress();
+    test_driver_confirmation_and_pause();
+    test_slipstream_and_boost();
+    test_slide_and_contact_line();
+    test_driver_strengths();
+    test_finish_order_and_splits();
     test_menus_wait_for_input();
     test_idle_throttle_coast_and_brake();
     test_steering_and_return();

@@ -1,0 +1,49 @@
+BAJA OUTRUN     /     MAX CRUZ RACING
+BAJA TOUR       /     4 STAGES     /     16.384 KM
+
+PLAY ON MAC
+  Extract the entire Baja-Tour folder. Install MAME and keep your own
+  neogeo.zip in Downloads, or set MAME_BIOS_DIR to your BIOS folder.
+  Double-click Play-Baja-Tour.command. The checksum warning is expected.
+  MAME loads this homebrew through its neodrift driver. Keep the supplied
+  roms folder separate from your arcade collection.
+
+  To launch by hand from the extracted folder
+  mame neodrift -rompath "$PWD/roms;$HOME/Downloads" -bios euro -skip_gameinfo -ctrlrpath "$PWD/mame/ctrlr" -ctrlr bajanew -nofilter
+
+SET UP
+  1          Start after the team splash.
+  Up/Down    Preview a stage. Start in Ensenada for the full tour.
+  Left/Right Pick Max for longer boost or Cruz for grip on loose ground.
+  A or 1     Confirm and go to the grid.
+
+RACE
+  A          Press on amber for a fast start. Hold for gas. Lift to coast.
+  Left/Right Tap to correct. Hold into a bend.
+  B          Brake. Tap while steering at speed to start a slide.
+             Follow the bend with A held. When RELEASE STEER lights,
+             straighten the wheels for a short drift turbo.
+  C          Tap while accelerating when BOOST READY appears in gold.
+  1          Pause or resume. While paused, B retries and Up opens setup.
+  Esc        Exit MAME.
+
+  Three opponents fight for the lead. The gap in metres at the top left
+  shows how close the next car is. Follow a rival closely to build boost,
+  then pull out and use it to pass. A clean pass, a slide into a bend or
+  a landing on the road also charges boost. Braking or running wide cuts it.
+
+THE FOUR LEGS
+  1  ENSENADA             Use the coastal straights to learn the draft.
+  2  VALLE DE GUADALUPE   Slide into the vineyard bends to carry more
+                          speed and earn double slide charge.
+  3  OJOS NEGROS          Line up before each crest. Land on the road at
+                          night for extra charge. Save boost for climbs.
+  4  SAN FELIPE           Stretch fifth gear across the open washes.
+                          Drafting builds charge twice as fast here.
+
+AT THE FLAG
+  Release A. When the choices appear, press A again for the next leg,
+  1 to retry this stage, or B for setup. A retry replaces that result.
+  Confirming a new start from setup starts a fresh run.
+  Finish all four legs in order for your combined time and win count.
+  Win all four for PERFECT TOUR. Best times and splits last until you quit.

@@ -34,7 +34,6 @@ static void clear_telemetry(void)
 
 static void update_game_telemetry(NgPad pad)
 {
-    bajanew_telemetry.frame = ng_game.frame;
     bajanew_telemetry.player_s = ng_game.sim.player_s;
     bajanew_telemetry.player_e = ng_game.sim.player_e;
     bajanew_telemetry.speed = ng_game.sim.speed;
@@ -52,13 +51,17 @@ static void update_game_telemetry(NgPad pad)
     bajanew_telemetry.surface = ng_game.sim.surface;
     bajanew_telemetry.position = ng_game.sim.position;
     bajanew_telemetry.steer = ng_game.sim.steer;
+    /* Publish the new tick only once all its fields have been written. */
+    bajanew_telemetry.frame = ng_game.frame;
 }
 
-static void update_telemetry(void)
+static void update_telemetry(uint32_t input_field)
 {
     const NgSystemState *system = ng_system_state();
     ng_telemetry.frames = ng_game.frame;
-    ng_telemetry.vblanks = ng_vblank_counter;
+    /* Timestamp the sample, including the short pause-card frames. Timing
+     * the end of the draw aliases different render costs into false stalls. */
+    ng_telemetry.vblanks = input_field;
     ng_telemetry.active_columns = ng_game.last_render.active_columns;
     ng_telemetry.vram_writes = ng_game.last_render.vram_writes;
     ng_telemetry.dropped_columns = ng_game.last_render.dropped_columns;
@@ -91,6 +94,21 @@ static void update_telemetry(void)
     ng_telemetry.raster_events_fired = ng_raster.fired;
 }
 
+/* Start the chase view in the lower half of the field. The 68000
+ * prepares the road by blanking, then streams the strips and car ahead
+ * of the beam. The tall arches used to change halfway down their sign.
+ * LSPC mode bits 15..7 count from 0x100 on NTSC line 0. After a vblank
+ * the counter wraps once before the target line. */
+static void wait_chase_line(uint32_t field)
+{
+    volatile const uint16_t *mode = (volatile const uint16_t *)0x3c0006UL;
+    while (ng_vblank_counter == field) {
+        uint16_t line = (uint16_t)(*mode >> 7);
+        if (line >= 0x100U + 146U && line < 0x100U + 240U) break;
+        ng_platform_kick_watchdog();
+    }
+}
+
 void ng_target_main(void)
 {
     uint32_t deadline;
@@ -112,21 +130,31 @@ void ng_target_main(void)
     deadline = ng_vblank_counter + BAJANEW_FIELDS_PER_FRAME;
     for (;;) {
         NgPad pad;
+        uint16_t edges = ng_game.tap_edges;
+        ng_game.tap_edges = 0;
         /* Pace on the vblank counter rather than counting waits: a frame that
          * runs long must not push the next one a whole field further out. */
-        while ((int32_t)(ng_vblank_counter - deadline) < 0) {
-            ng_platform_wait_vblank();
+        for (;;) {
+            uint32_t observed = ng_vblank_counter;
+            if ((int32_t)(observed - deadline) >= 0) break;
+            /* Use the same sample for the deadline test and wait. A vblank
+             * during the pad read must not cost us another whole field. */
+            edges |= ng_platform_read_pad(1).pressed;
+            while (ng_vblank_counter == observed) ng_platform_kick_watchdog();
         }
+        if (ng_game.sim.phase == BAJA_PHASE_RACING || ng_game.sim.phase == BAJA_PHASE_COUNTDOWN)
+            wait_chase_line(deadline);
         deadline = ng_vblank_counter + BAJANEW_FIELDS_PER_FRAME;
         (void)ng_raster_activate(&ng_raster, ng_timing_profile(NG_VIDEO_NTSC), 0);
         pad = ng_platform_read_pad(1);
+        pad.held |= edges;
         bajanew_game_tick(&ng_game, pad);
         {
             uint8_t command = bajanew_game_audio(&ng_game);
             if (command != 0U) (void)ng_audio_enqueue(&ng_audio, command);
         }
         ng_audio_update(&ng_audio);
-        update_telemetry();
+        update_telemetry(deadline - BAJANEW_FIELDS_PER_FRAME);
         update_game_telemetry(pad);
         /* Frame, telemetry and sound all settled: probes key on this. */
         bajanew_stage = 12;

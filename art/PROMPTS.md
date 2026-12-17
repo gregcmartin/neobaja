@@ -210,3 +210,22 @@ pixel-art style, on a flat solid magenta background (#FF00FF) that fills
 everything that is not dust.  No vehicle, no tyre, no ground, no sky, no text,
 no words, no watermark.  Three sizes make the animation behind the player and
 any rival close enough to read.
+
+## Ensenada rework, 2026-12-16
+
+No new generation prompts or model sessions were used. The rework uses the
+approved raw artwork already documented here. See `ART_PROVENANCE.md` for
+the revised conversion and `ENSENADA.sha256` for cartridge input hashes.
+
+## Baja Tour expansion, 2026-12-17
+
+No image-generation prompts or generation services were used for the
+expansion. The new stages use authored drawing routines, fixed palettes
+and deterministic procedural textures. See `tools/tour_art.py`,
+`tools/road_strips.py`, `ART_PROVENANCE.md` and `TOUR.sha256`.
+
+## Race detail and title, 2026-12-17
+
+This pass used the existing approved artwork and original pixel drawing
+code. There were no image generation requests. The screenshots are game
+output captured with `tools/check_goneo.sh`.

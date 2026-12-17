@@ -21,7 +21,6 @@ SSG_CLOCK = YM_CLOCK / 4.0
 # gives 65.5 Hz, and seven ticks per sixteenth is 140 BPM.
 TICK_PERIOD = 203
 TICKS_PER_16TH = 7
-ADPCM_B_BASE_DELTA = 0x5555     # 18518 Hz
 
 NOTE_NAMES = {"C": 0, "C#": 1, "DB": 1, "D": 2, "D#": 3, "EB": 3, "E": 4, "F": 5,
               "F#": 6, "GB": 6, "G": 7, "G#": 8, "AB": 8, "A": 9, "A#": 10, "BB": 10, "B": 11}
@@ -72,8 +71,14 @@ INSTRUMENTS = {
                                          (0x01, 0x7f, 0x1f, 0x1f, 0x1f, 0x0f),
                                          (0x01, 0x7f, 0x1f, 0x1f, 0x1f, 0x0f),
                                          (0x01, 0x7f, 0x1f, 0x1f, 0x1f, 0x0f)]},
+    # Two coupled pairs: low firing pulses and a slightly detuned upper
+    # exhaust harmonic. The long sustain lets pitch change without a click.
+    "motor": {"alg": 4, "fb": 5, "ops": [(0x01, 0x12, 0x1f, 0, 0, 0x0f),
+                                         (0x02, 0x09, 0x1f, 0, 0, 0x0f),
+                                         (0x13, 0x1b, 0x1f, 0, 0, 0x0f),
+                                         (0x24, 0x10, 0x1f, 0, 0, 0x0f)]},
 }
-INSTRUMENT_ORDER = ["bass", "lead", "organ", "kick"]
+INSTRUMENT_ORDER = ["bass", "lead", "organ", "kick", "motor"]
 
 
 def instrument_bytes(name: str) -> list[int]:
@@ -166,10 +171,10 @@ class Track:
 
 
 def ensenada_song() -> list[list[int]]:
-    """'Pacific Run': a driving surf-rock loop in A, sixteen bars.
+    """'Pacific Run': a driving surf-rock loop in A, thirty-two bars.
 
     Chords: A A F#m F#m D D E E, twice, with the lead answering itself the
-    second time around.
+    second time around. The bridge drops to half time before the final solo.
     """
     bass = Track(8)
     bass.instrument(INSTRUMENT_ORDER.index("bass"))
@@ -233,11 +238,123 @@ def ensenada_song() -> list[list[int]]:
         pattern = "h h s h h h s o" if bar % 4 != 3 else "h h s h s h s s"
         hats.drums(pattern, kit)
 
+    # Leave space for the engine in the lower register of the bridge.
+    # The lead climbs an octave back into the original riff at the loop.
+    bridge = ["D", "E", "F#m", "F#m", "D", "E", "A", "A"]
+    solo = ["F#m", "D", "A", "E", "F#m", "D", "E", "E"]
+    melody = [
+        ". . A4 - F#4 - E4 .", "G#4 - B4 - . . . E4",
+        "F#4 - - - C#4 . E4 .", "F#4 - - - - - . .",
+        ". D4 F#4 A4 - - F#4 .", "E4 - B4 - G#4 . B4 .",
+        "C#5 - - B4 A4 - E4 .", ". E4 A4 B4 C#5 - E5 .",
+        "F#5 - C#5 A4 . A4 C#5 E5", "D5 - F#5 A5 - F#5 E5 D5",
+        "C#5 . A4 C#5 E5 - A5 .", "G#5 - F#5 E5 . B4 C#5 E5",
+        "A5 - E5 F#5 C#5 . A4 B4", "D5 - A4 D5 F#5 A5 - .",
+        "B5 A5 G#5 E5 B4 - E5 .", "G#5 - B5 - - . . .",
+    ]
+    for n, chord in enumerate(bridge + solo):
+        root, third, fifth, high = arps[chord].split()
+        low = bass_line[chord].split()[0]
+        bass.bars(f"{low} - . {fifth} {low} . {root} ." if n < 8 else bass_line[chord], gate=.78)
+        lead.bars(melody[n], gate=.87)
+        pad.bars(pad_line[chord] if n < 8 else f". {third} . {fifth}", gate=.85)
+        kick.bars("A2 . A2 ." if n < 7 else "A2 A2 A2 A2", gate=.48)
+        run = [high, fifth, third, fifth, root, third, fifth, third]
+        arp_a.bars(" ".join(run + (["."] * 8 if n < 8 else run[::-1])), gate=.66)
+        arp_b.bars(stabs[chord] if n >= 8 else f". . {third} - . {root} . .", gate=.55)
+        if n in (7, 15):
+            hats.drums("s . s s h s s o", kit)
+        else:
+            hats.drums("h . h h s . h o" if n < 8 else "h h s o h h s h", kit)
+
     return [bass.finish(), lead.finish(), pad.finish(), kick.finish(),
             arp_a.finish(), arp_b.finish(), hats.finish()]
 
 
-SONGS = [("ensenada", ensenada_song)]
+# The rhythm sections use the same seven hardware channels as Pacific Run.
+# Each part consumes exactly one bar per chord, keeping the loops phase locked.
+TRIADS = {
+    "Am": "A2 C4 E4 A4", "G": "G2 B3 D4 G4", "F": "F2 A3 C4 F4",
+    "E": "E2 G#3 B3 E4", "Dm": "D3 F4 A4 D5", "C": "C3 E4 G4 C5",
+    "C#m": "C#3 E4 G#4 C#5", "A": "A2 C#4 E4 A4", "B": "B2 D#4 F#4 B4",
+    "F#m": "F#2 A3 C#4 F#4", "D": "D3 F#4 A4 D5", "Bm": "B2 D4 F#4 B4",
+}
+
+
+def tour_song(stage):
+    bass, lead, pad, kick, arps, reply, drums = [Track(n) for n in (8,8,4,8,16,8,8)]
+    for channel, instrument in zip((bass,lead,pad,kick), ("bass","lead","organ","kick")):
+        channel.instrument(INSTRUMENT_ORDER.index(instrument))
+    arps.volume(7)
+    reply.volume(7 if stage != 2 else 6)
+    if stage == 1:  # Vino Tinto. Syncopated chord stabs against a descending bass.
+        changes = "Am G F E Am G F E Dm Am F E Dm C F E"
+        melody = [
+            "A4 . C5 E5 - C5 B4 A4", "G4 - . B4 D5 G5 D5 .",
+            "A4 . C5 F5 - E5 C5 A4", "G#4 - B4 . E5 - - .",
+            "A5 G5 E5 . C5 - E5 .", "G5 . D5 B4 . D5 B4 G4",
+            "F4 A4 C5 - A4 F4 C5 .", "B4 - G#4 B4 E5 - - .",
+            "F5 - E5 D5 A4 . D5 .", "E5 C5 . A4 - . E4 A4",
+            "C5 . F5 - E5 C5 . A4", "B4 G#4 . B4 E5 - . .",
+            "A4 D5 . F5 E5 D5 A4 .", "G4 . C5 - E5 G5 E5 .",
+            "A5 . F5 C5 - A4 . F4", "E4 G#4 B4 D5 E5 - . G#4"]
+    elif stage == 2:  # Black Glass. Half-time kick with a high delayed answer.
+        changes = "C#m A E B C#m A E B F#m A C#m B F#m A B B"
+        melody = [
+            ". . G#4 - - E4 C#4 .", "A4 - - - E4 . . .",
+            "B4 - E5 - - - B4 .", "F#4 - - D#4 - . . .",
+            "G#4 . B4 . C#5 - - -", ". . E5 - C#5 - A4 .",
+            "G#4 - - E4 - G#4 B4 .", "F#4 - - - . . . .",
+            "C#5 - A4 - - . F#4 .", "E5 - - - C#5 B4 A4 .",
+            "G#4 - - . E5 - C#5 .", "D#5 - B4 - - - . .",
+            "F#5 - - E5 C#5 - . .", "A4 - C#5 - E5 - - .",
+            "D#5 - - F#5 - D#5 B4 .", "F#4 - - - - . B3 ."]
+    else:  # Redline. Octave bass and a double-time lead in D.
+        changes = "D G Bm A D G Bm A G A D Bm G A Bm A"
+        melody = [
+            "D5 D5 . F#5 A5 - F#5 D5", "B4 D5 G5 . D5 . B4 A4",
+            "B4 - D5 F#5 B5 A5 F#5 D5", "E5 C#5 . A4 E5 . A5 .",
+            "A5 F#5 D5 . A4 D5 F#5 A5", "G5 . D5 B4 G4 B4 D5 .",
+            "F#5 - A5 B5 - A5 F#5 D5", "E5 - C#5 E5 A5 - . .",
+            "G5 . G5 . F#5 E5 D5 .", "A5 - E5 C#5 E5 . A4 .",
+            "F#5 E5 D5 . A4 F#4 A4 D5", "F#5 - - D5 B4 . F#4 B4",
+            "B4 B4 D5 . G5 D5 B4 .", "C#5 E5 A5 - E5 . C#5 A4",
+            "B4 D5 F#5 . B5 - A5 F#5", "E5 - A5 . E5 C#5 A4 ."]
+    kit = {"h": (2,6), "s": (12,12), "o": (4,9)}
+    assert len(changes.split()) == len(melody) == 16
+    for bar, (chord, tune) in enumerate(zip(changes.split(), melody)):
+        assert len(tune.split()) == 8
+        low, third, fifth, top = TRIADS[chord].split()
+        root = low[:-1]+str(int(low[-1])+1)
+        lead.bars(tune, gate=(.75,.93,.80)[stage-1])
+        if stage == 1:
+            bass.bars(f"{low} - . {root} . {low} {fifth} .", gate=.74)
+            kick.bars("A2 . . A2 . . A2 .", gate=.42)
+            pad.bars(f". {third} . {fifth}", gate=.5)
+            arps.bars(f"{root} {third} {fifth} . {top} . {fifth} . . {third} {fifth} {top} . {fifth} {third} .", gate=.55)
+            reply.bars(f". . {fifth} . . {third} . {fifth}", gate=.36)
+            beat = "h h s h o s h s"
+        elif stage == 2:
+            bass.bars(f"{low} - {root} . . {low} - {root}", gate=.9)
+            kick.bars("A2 . . . A2 . . A2", gate=.44)
+            pad.bars(f"{third} - - -", gate=.92)
+            arps.bars(" ".join([root, ".", fifth, third, top, ".", fifth, "."]*2), gate=.72)
+            reply.bars(f". . . {top} - . {fifth} .", gate=.66)
+            beat = "h . h h s . h o"
+        else:
+            bass.bars(f"{low} {root} {low} {root} {low} {low} {root} {low}", gate=.68)
+            kick.bars("A2 . A2 . A2 . A2 .", gate=.48)
+            pad.bars(f"{third} - {fifth} .")
+            arps.bars(" ".join([root, third, fifth, top, fifth, third, fifth, third]*2), gate=.51)
+            reply.bars(f". {top} . {fifth} . {top} {fifth} .", gate=.38)
+            beat = "h o s h h h s o"
+        drums.drums(beat if bar%4 != 3 else "h h s h s o s s", kit)
+    return [part.finish() for part in (bass, lead, pad, kick, arps, reply, drums)]
+
+
+SONGS = [("ensenada", ensenada_song), ("valle", lambda: tour_song(1)),
+         ("ojos", lambda: tour_song(2)), ("felipe", lambda: tour_song(3))]
+
 
 
 # --------------------------------------------------------------- emission --
@@ -251,7 +368,6 @@ def db(values: list[int]) -> str:
 
 def main() -> None:
     report = json.loads((OUT / "gen/audio_report.json").read_text(encoding="utf-8"))
-    samples = {s["name"]: s for s in report["samples"]}
     lines = ["; Generated by tools/ngsong.py.  Do not edit.", "",
              f"tick_period:\n        .db     {TICK_PERIOD}", "",
              "fnum_table:"]
@@ -268,21 +384,22 @@ def main() -> None:
     for index in range(16):
         if index < len(effects):
             s = effects[index]
-            channel_bit = 1 << index
-            table += [channel_bit, 0xdf, s["start_page"] & 0xff, s["start_page"] >> 8,
+            # Six physical ADPCM-A voices. Pair mutually exclusive cues,
+            # leaving room for contact, boost and a pass to overlap.
+            channel = [0, 1, 2, 3, 4, 5, 4, 5, 2, 2, 5, 3][index]
+            # Preserve headroom when a pass, boost and landing coincide.
+            level = 0xdb if index < 6 else 0xd8
+            table += [1 << channel, level, s["start_page"] & 0xff, s["start_page"] >> 8,
                       s["end_page"] & 0xff, s["end_page"] >> 8]
         else:
             table += [0, 0, 0, 0, 0, 0]
     lines += [db(table), ""]
-    engine = samples["engine"]
-    lines += ["engine_start:", db([engine["start_page"] & 0xff, engine["start_page"] >> 8]),
-              "engine_end:", db([engine["end_page"] & 0xff, engine["end_page"] >> 8]),
-              "engine_level:", db([0xc0]), "", "engine_pitch_table:"]
+    lines += ["engine_pitch_table:"]
     pitch = []
     for step in range(63):
-        ratio = 0.7 * (2.4 / 0.7) ** (step / 62.0)
-        delta = int(round(ADPCM_B_BASE_DELTA * ratio))
-        pitch += [delta & 0xff, delta >> 8]
+        hz = 35 + 118 * step / 62
+        fnum = round(hz * 144 * (1 << 20) / YM_CLOCK / 2)  # block 2
+        pitch += [0x10 | (fnum >> 8), fnum & 0xff]
     lines += [db(pitch), "", "instrument_table:"]
     for name in INSTRUMENT_ORDER:
         lines.append(f"; {name}")

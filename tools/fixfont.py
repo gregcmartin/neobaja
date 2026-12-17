@@ -196,7 +196,7 @@ BIG: dict[str, tuple[str, ...]] = {
 }
 
 
-SHEET_TILES = 1024
+SHEET_TILES = 4096
 
 
 def _paint(sheet: np.ndarray, x0: int, y0: int, rows: tuple[str, ...], shade: int,
@@ -247,7 +247,8 @@ def _blit(sheet: np.ndarray, code: int, rows: tuple[str, ...], shade: int,
     cell_x, cell_y = (code % 16) * 8, (code // 16) * 8
     # Confine an 8x8 glyph's shadow to its own cell.
     cell = np.zeros((8, 8, 4), dtype=np.int32)
-    _paint(cell, 0, 0, rows, shade, shade != SHADE_CYAN, ground=ground)
+    _paint(cell, 0, 0, rows, shade, shade != SHADE_CYAN, ground=ground,
+           outline=ground is None and shade != SHADE_CYAN)
     sheet[cell_y:cell_y + 8, cell_x:cell_x + 8] = cell
 
 
@@ -266,7 +267,7 @@ def _blit_big(sheet: np.ndarray, base: int, rows: tuple[str, ...], shade: int,
 
 
 def build_sheet(art: dict[int, np.ndarray] | None = None) -> np.ndarray:
-    """Return the 128x320 RGBA FIX source: 640 tiles in a 16 wide grid.
+    """Return the 128x2048 RGBA FIX source: 4096 tiles in a 16 wide grid.
 
     `art` maps a tile code to an 8x8 RGBA tile already on the FIX palette,
     for HUD artwork such as the tachometer face."""
@@ -274,13 +275,18 @@ def build_sheet(art: dict[int, np.ndarray] | None = None) -> np.ndarray:
     for character, rows in GLYPHS.items():
         code = ord(character)
         _blit(sheet, code, rows, SHADE_IVORY)
+        _blit(sheet, code + 0xd00, rows, SHADE_IVORY, ground=SHADE_SHADOW)
+        _blit(sheet, code + 0xd80, rows, SHADE_AMBER, ground=SHADE_SHADOW)
+        _blit(sheet, code + 0xe00, rows, SHADE_CYAN, ground=SHADE_SHADOW)
         _blit(sheet, code + AMBER_OFFSET, rows, SHADE_AMBER)
         _blit(sheet, code + GREEN_BASE, rows, SHADE_LIME, ground=SHADE_LCD)
     for character, rows in BLOCKS.items():
-        _blit(sheet, ord(character), rows, SHADE_CYAN)
+        _blit(sheet, ord(character), rows, SHADE_CYAN, ground=SHADE_SHADOW)
     for index, character in enumerate(BIG_CHARS):
-        _blit_big(sheet, BIG_BASE + index * 4, BIG[character], SHADE_IVORY)
-        _blit_big(sheet, BIG_BASE + BIG_AMBER_OFFSET + index * 4, BIG[character], SHADE_AMBER)
+        _blit_big(sheet, BIG_BASE + index * 4, BIG[character], SHADE_IVORY,
+                  ramp=(7,7,7,7,1,1,1,12,8,12,12,12,12,1,1,7))
+        _blit_big(sheet, BIG_BASE + BIG_AMBER_OFFSET + index * 4, BIG[character], SHADE_AMBER,
+                  ramp=(7,1,15,15,15,2,2,2,4,4,2,2,2,2,15,15))
         _blit_big(sheet, BIG_BASE + BIG_BLUE_OFFSET + index * 4, BIG[character], SHADE_IVORY,
                   ramp=BLUE_RAMP)
         _blit_big(sheet, BIG_GREEN_BASE + index * 4, BIG[character], SHADE_LIME,

@@ -127,7 +127,7 @@ def strip_geometry() -> list[dict]:
         width = int(round(2.0 * span * FUNNEL_K * dy1))
         width = max(32, min(640, (width + 15) // 16 * 16))
         # Author tall enough that a downhill stretch never opens a seam.
-        height = max(16, (int(round(rows * 1.9)) + 15) // 16 * 16)
+        height = 32 if 7 <= b <= 10 or b == 18 else 16
         depth_far = 480.0 / dy0
         depth_near = 480.0 / dy1
         out.append({
@@ -152,60 +152,101 @@ def stripe_shifts() -> list[int]:
     return [int(v) for v in match.group(1).replace("\n", " ").split(",") if v.strip()]
 
 
-def render_strip(texture: np.ndarray, depths: np.ndarray,
-                 geometry: dict) -> tuple[np.ndarray, np.ndarray]:
-    """Draw one band strip: a perspective slice of the rectified road.
+# A single value ramp across the funnel keeps the tyre tracks continuous
+# as they pass from one hardware strip to the next.
+SAND = np.array([
+    (49, 32, 32), (73, 40, 32), (90, 49, 32), (107, 57, 32),
+    (123, 65, 33), (140, 74, 33), (157, 90, 41), (173, 99, 41),
+    (189, 115, 49), (206, 132, 58), (222, 148, 66), (230, 165, 82),
+    (239, 181, 99), (247, 197, 123), (255, 222, 156)
+], dtype=np.int32)
 
-    Returns the strip and a mask of its verge pixels, which the palette
-    builder keeps on their own entries so the surface phase can stream them.
+
+def gravel(texture: np.ndarray, depths: np.ndarray, stage: int) -> np.ndarray:
+    """Wrap the rectified dirt with world-space ruts and clusters of scree.
+
+    One texel is 2cm across by 5cm long. Longitudinal detail is prefiltered
+    at projection, so the horizon does not shimmer at race pace.
     """
+    rng = np.random.default_rng(8106 + stage * 197)
+    z, x = np.mgrid[0:320, 0:1024]
+    angle = z * (2 * np.pi / 320)
+    u = (x - 512) / 200
+    edge = np.abs(u)
+    q = u + .039 * np.sin(angle + u * 3) + .012 * np.sin(angle * 3 - u * 10)
+    row = np.searchsorted(depths, depths[0] + (z % 160) / 20).clip(0, len(depths)-1)
+    col = ((u / TEX_U_SPAN + 1) * TEX_W / 2).astype(int)
+    raw = texture[row, col].mean(axis=-1)
+    grit = rng.normal(0, 1, x.shape)
+    streaks = sum(np.roll(grit, i, axis=0) for i in range(8)) * .29
+    v = 9.8 + np.clip((raw - 145) * .014, -1.3, 1.2)
+    v += .38 * np.cos(angle * 2 + 4 * u) + .32 * np.sin(angle * 4 + 9 * u)
+    v += .72 * streaks + .54 * grit
+    if stage == 1:  # packed red earth, woven ruts and scattered leaf litter
+        q += .037 * np.sin(angle * 2 - u*4)
+        v += .53*np.sin(7*u+np.sin(3*angle)) + .52*(grit>1.35)
+    elif stage == 2:  # stony high country, reflective limestone chips
+        v += .38*grit + 2.1*(grit>1.36)
+        q -= .023*np.sin(4*angle+u*8)
+    elif stage == 3:  # corrugated sand, broad shallows between tyre channels
+        v += .56*np.sin(angle*13 + np.cos(u*4)) - .25*grit
+        q += .02*np.cos(angle*3)
+    grooves = [(-.79, -.54, -.15, .14, .46, .76), (-.74,-.5,-.21,.22,.53,.78),
+               (-.82, -.48, -.34, .07, .4, .74), (-.65, -.59, -.17, .16, .59, .65)]
+    for rut in grooves[stage]:
+        d = np.abs(q - rut)
+        v -= 2.65 * np.exp(-((d / .052) ** 2))
+        v += .88 * np.exp(-(((d - .058) / .018) ** 2))
+        v -= .95 * (d < .009)
+    # Old tyre marks cross the racing line. Use the same coordinates
+    # as the grooves, including at the seam in the 16 m texture loop.
+    arc = u - .33*np.sin(angle-.43*stage)
+    for path in (-.26,.26):
+        dt = arc - path
+        tread = (np.cos(angle*28 + dt*120) > .3) & (np.abs(dt)<.038)
+        v -= (.74+np.sin(angle)*.65) * (np.exp(-(dt/.042)**2) + tread)
+    berm = edge + .012 * np.cos(angle * 4) + .013 * streaks
+    v += (berm > .91) * 1.15
+    v -= (berm > .97) * 3.5
+    v = np.where(berm > 1.03, 4.6 + 1.65 * streaks + 1.95 * grit, v)
+    # A broken lip catches sunlight on the safe side of the loose gravel.
+    v += (np.abs(berm-.935)<.017) * (1.75+.86*np.cos(angle*8))
+    v -= (np.abs(berm-1.015)<.024) * 1.3
+    for _ in range(2100):
+        cx = rng.integers(6, 1018)
+        cy = rng.integers(3, 317)
+        r = int(rng.integers(1, 6 if abs(cx-512) > 202 else 3))
+        v[cy:cy+2, cx-r:cx+r] -= 3.7
+        v[cy-1:cy, cx-r+1:cx+r] += 3.0
+    return v.clip(0, 14)
+
+
+def render_strip(surface: np.ndarray, geometry: dict, stage: int) -> np.ndarray:
     width, height = geometry["width"], geometry["height"]
     dy0, dy1 = geometry["dy0"], geometry["dy1"]
-    out = np.zeros((height, width, 4), dtype=np.float64)
-    verge = np.zeros((height, width), dtype=bool)
-    xs = np.arange(width) - (width - 1) / 2.0
-    base = depths[0]
-    span = depths[-1] - depths[0]
-
-    # How much road crosses one screen row here, in metres.  Near strips get a
-    # wide filter because that road is genuinely a blur at racing speed.
-    metres_per_row = geometry["depth_span_m"] / max(1, geometry["rows"])
-    blur_rows = int(np.clip(len(depths) * metres_per_row / span, 1, len(depths) // 4))
-
-    for row in range(height):
-        dy = dy0 + (dy1 - dy0) * (row + 0.5) / height
-        half_width = FUNNEL_K * dy
-        depth = 480.0 / dy
-        v = base + ((depth - base) % span)
-        index = int(np.searchsorted(depths, v))
-        index = min(max(index, 0), len(depths) - 1)
-        lo = max(0, index - blur_rows // 2)
-        hi = min(len(depths), lo + max(1, blur_rows))
-        line = texture[lo:hi].mean(axis=0)
-
-        u = np.clip(xs / half_width, -TEX_U_SPAN * 0.999, TEX_U_SPAN * 0.999)
-        col = np.clip(((u + TEX_U_SPAN) / (2.0 * TEX_U_SPAN) * TEX_W).astype(int),
-                      0, TEX_W - 1)
-        out[row, :, :3] = line[col]
-        out[row, :, 3] = 255.0
-        verge[row] = np.abs(u) >= VERGE_U
-
-    return out, verge
+    dy = dy0 + (dy1 - dy0) * (np.arange(height) + .5) / height
+    u = (np.arange(width) - (width - 1) / 2)[None, :] / (FUNNEL_K * dy[:, None])
+    column = np.rint(512 + u * 200).astype(int).clip(0, 1023)
+    steps = np.arange(ROAD_PHASES)[:, None, None] * (320 // ROAD_PHASES)
+    depth = 480.0 / dy[None, :, None]
+    row = np.rint(depth * 20 + steps).astype(int) % 320
+    blur = int(np.clip(geometry["depth_span_m"] * 16 / geometry["rows"], 1, 48))
+    smooth = sum(np.roll(surface, i - blur//2, axis=0) for i in range(blur)) / blur
+    # Far gravel shares a broader highlight than the near stones.
+    value = smooth[row, column] * .7 + surface[row, column] * .30
+    if stage == 2:
+        # Cool shoulders with a warmer driving lane under the light beam.
+        value = np.clip(value - np.maximum(0, np.abs(u) - .68) * 6, 0, 14)
+    alpha = np.abs(u) < (1.43 + .037 * value)
+    return np.concatenate([SAND[np.rint(value).astype(int)],
+                           alpha[..., None] * 255], axis=3).reshape(-1, width, 4)
 
 
-def build_sheets() -> tuple[list[tuple[str, np.ndarray, np.ndarray, dict]], dict]:
-    """One strip per band.
-
-    Each band owns a palette, and its alternate surface phase is a second set
-    of colours for that palette rather than a second set of tiles: flipping a
-    band's phase costs sixteen palette words and no VRAM at all.
-    """
+def build_sheets(stage=0) -> tuple[list[tuple[str, np.ndarray, dict]], dict]:
     texture, depths = rectify_road_texture()
-    sheets = []
-    for geometry in strip_geometry():
-        strip, verge = render_strip(texture, depths, geometry)
-        sheets.append((f"road{geometry['band']:02d}",
-                       np.clip(strip, 0, 255).astype(np.int32), verge, geometry))
+    surface = gravel(texture, depths, stage)
+    sheets = [(f"road{g['band']:02d}", render_strip(surface, g, stage), g)
+              for g in strip_geometry()]
     report = {
         "plate": PLATE,
         "vanishing_point": [PLATE_VX, PLATE_VY],
@@ -213,10 +254,11 @@ def build_sheets() -> tuple[list[tuple[str, np.ndarray, np.ndarray, dict]], dict
         "near_depth_m": PLATE_NEAR_DEPTH,
         "texture_rows": int(len(depths)),
         "texture_columns": TEX_W,
-        "texture_length_m": TEX_LEN_M,
+        "base_texture_length_m": TEX_LEN_M,
+        "travel_length_m": 16.0,
+        "surface_seed": 8106 + stage * 197,
         "lateral_span_road_half_widths": TEX_U_SPAN,
         "strip_span_road_half_widths": STRIP_U_SPAN,
-        "edge_accent": {"berm_gain": 1.20, "verge_gain": 0.84},
         "shadow_floor": SHADOW_FLOOR,
         "shadow_tone": list(SHADOW_TONE),
         "warm_gain": list(WARM_GAIN),

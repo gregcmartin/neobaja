@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Convert the approved BAJANEW artwork into Forge68 asset sources.
 
-Inputs are only the approved originals under art/ plus the hand-authored FIX
-glyphs.  Every sheet is pre-quantised to the palette it declares, so the ROM
+Inputs are approved originals under art/, procedural terrain and native glyphs.  Every sheet is pre-quantised to the palette it declares, so the ROM
 compiler performs an exact index lookup and the conversion is reproducible.
 """
 from __future__ import annotations
@@ -21,33 +20,35 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fixfont
 import grok_props
 import road_strips
+import tour_art
+import race_detail
 from bajaart import (ASSETS, ENV_K, ENV_VX, ENV_VY, FUNNEL_K, HORIZON_Y, RAW, ROOT, SOURCE, TEX_U_SPAN,
                      TEX_W, band_tables, box_resize, hard_alpha, hex_rgb, load_rgba,
                      neo_quantise, neo_word, pick_palette, save_sheet, sha256,
                      write_json)
 
-SPLASH_SOURCE = ROOT / "02_REFERENCE_LIBRARY/developer-splash/devsplashlogo.jpg"
+SPLASH_SOURCE = ROOT / "art/raw/user/devsplashlogo.jpg"
 
 # ---------------------------------------------------------------- geometry --
 
 # The frame of every vehicle sheet spans this much world width, so one shared
 # projection sizes the player and the rivals identically.
 VEHICLE_FRAME_M = 2.6
-PLAYER_FRAME = (144, 112)
+PLAYER_FRAME = (128, 96)
 RIVAL_LODS = [(96, 96), (64, 64), (32, 32), (16, 16)]
 
 SCREEN_W, SCREEN_H = 320, 224
 # Backdrop layers.  Both are cut from one scaling of the plate so the join at
 # the horizon is seamless: the sky layer pans a little with the bends and the
 # ground layer, being nearer, pans more.
-BACKDROP_SCALE = 540.0 / 1498.0
+BACKDROP_SCALE = 0.50
 # The sky stops a few rows above the horizon and the ground layer, cut from
 # the same rows of the plate, takes over there: the join is invisible and the
 # sky's hardware footprint ends where its pixels do.
 GROUND_ABOVE_HORIZON = 4
 SKY_H = HORIZON_Y - GROUND_ABOVE_HORIZON
-GROUND_H = 112
-SKY_PAN = 40
+GROUND_H = 144
+SKY_PAN = 42
 GROUND_PAN = 60
 # Palette slots: scenery kinds from 40, dust at 60, one per road band from 64.
 SCENERY_PALETTE_BASE = 40
@@ -221,31 +222,36 @@ def palette_words(colours: list[tuple[int, int, int]]) -> list[int]:
     return words
 
 
-def build_road(sprites: list[dict]) -> dict:
-    strips, report = road_strips.build_sheets()
+def build_road(sprites: list[dict], stage: int) -> dict:
+    strips, report = road_strips.build_sheets(stage)
+    prefix = ("", "_valle", "_ojos", "_felipe")[stage]
     report["plate_source"] = "art/raw/grok/road_plate.jpg"
     palettes = []
     total_columns = 0
-    for name, strip, verge, geometry in strips:
-        solid = hard_alpha(strip)
-        # Road surface and verge get their own entries so the phase can darken
-        # the verge hard while the surface only breathes.
-        road_pixels = solid.copy()
-        road_pixels[verge, 3] = 0
-        verge_pixels = solid.copy()
-        verge_pixels[~verge, 3] = 0
-        road_palette = pick_palette(road_pixels, 9)
-        verge_palette = pick_palette(verge_pixels, 6) if verge.any() else []
-        palette = road_palette + [c for c in verge_palette if c not in road_palette]
-        while len(palette) < 15:
-            palette.append("#%02X%02X%02X" % (len(palette) * 3, 0, 0))
-        palette = palette[:15]
+    for name, strip, geometry in strips:
+        solid = strip
+        name = "road" + prefix + name[4:]
+        palette = ["#%02X%02X%02X" % tuple(c) for c in road_strips.SAND]
         base = [hex_rgb(c) for c in palette]
-        is_verge = [c not in road_palette for c in palette]
         depth = geometry["depth_mid_m"]
-        phase_a = haze(base, depth)
-        phase_b = haze([shade([c], 0.80 if v else 0.96)[0] for c, v in zip(base, is_verge)], depth)
+        if stage == 1:
+            base = [(min(255, round(r*1.10)), round(g*.87), min(255,b+16)) for r,g,b in base]
+        elif stage == 2:
+            night = tour_art.rgb("090b21 0d132f 141a3f 1a2249 232c56 28386a 354477 435682 566898 7485ab 91a5c6 afbede c6d9ee dbe9ff ffffff")[:,:3]
+            beam = np.clip((26-depth)/20, 0, 1)
+            base = (night * (1 - beam*.60) + np.array(base)*beam*.68).clip(0,255).astype(int).tolist()
+        elif stage == 3:
+            base = [(min(255, r+23), min(255, int(g*1.11+19)), min(255,b+20)) for r,g,b in base]
+        phase_a = haze(base, depth) if stage != 2 else base
+        phase_b = shade(phase_a, .94)
+        # Slopes facing away from the light shift toward the colour of
+        # the local sky. Keep a little warmth in the headlight beam.
+        tint = [(29,42,76), (59,19,74), (21,40,105), (118,53,51)][stage]
+        gain = (.20,.23,.16,.19)[stage]
+        shadow = [tuple(round(c*(1-gain)+t*gain) for c,t in zip(rgb,tint)) for rgb in phase_a]
         palettes.append({"band": geometry["band"],
+                         "shadow_a": palette_words(shadow),
+                         "shadow_b": palette_words(shade(shadow,.94)),
                          "phase_a": palette_words(phase_a),
                          "phase_b": palette_words(phase_b)})
         sprites.append(emit(name, solid, (geometry["width"], geometry["height"]),
@@ -260,7 +266,7 @@ def build_road(sprites: list[dict]) -> dict:
     report["palettes"] = palettes
     report["palette_base"] = ROAD_PALETTE_BASE
     report["haze"] = list(ROAD_HAZE)
-    report["phase_gain"] = {"road": 0.96, "verge": 0.80}
+    report["phase_gain"] = {"road": 0.94, "verge": 0.94}
     return report
 
 
@@ -308,6 +314,13 @@ def build_drivers(sprites: list[dict]) -> dict:
     for index, (name, box) in enumerate(zip(("driver_max", "driver_cruz"), DRIVER_BOXES)):
         x0, y0, x1, y1 = box
         art = fit_sprite(rgba[y0:y1 + 1, x0:x1 + 1], DRIVER_FRAME)
+        # The raw jerseys carried placeholder digits. A dark stitched race
+        # bib with a gold rim and native glyph keeps 8 and 6 legible at 1x.
+        x, y = [(48, 61), (21, 63)][index]
+        art[y:y+25, x:x+23] = (26, 20, 36, 255)
+        art[y+1:y+24, x+1:x+22] = (247, 183, 58, 255)
+        art[y+2:y+23, x+2:x+21] = (26, 20, 36, 255)
+        letter(art, "86"[index], x+4, y+5, 2, (255, 245, 208))
         palette = pick_palette(art)
         sprites.append(emit(name, art, DRIVER_FRAME,
                             (DRIVER_FRAME[0] // 2, DRIVER_FRAME[1] - 1),
@@ -337,19 +350,26 @@ def build_backdrop(sprites: list[dict]) -> dict:
     vp_x = ENV_VX * BACKDROP_SCALE
     vp_y = int(round(ENV_VY * BACKDROP_SCALE))
 
-    sky_top = vp_y - HORIZON_Y
-    sky = fitted[sky_top:sky_top + SKY_H].copy()
+    # Preserve the blue sky and high cloud bank above the mountains. Clear
+    # the painted aircraft in the approved raw so the moving one flies alone.
+    plate[24:118, 882:1082] = plate[24:118, 648:848]
+    sky = box_resize(plate[:int(ENV_VY - GROUND_ABOVE_HORIZON / BACKDROP_SCALE)],
+                     width, SKY_H)
+    # A second palette for the coastline keeps whitecaps, turquoise surf
+    # and rock highlights separate from the blues in the sky.
+    coast = race_detail.coastal_skyline(sky[48:])
+    sky = sky[:48].copy()
     sky[..., 3] = 255.0
 
     ground = fitted[vp_y - GROUND_ABOVE_HORIZON:vp_y - GROUND_ABOVE_HORIZON + GROUND_H].copy()
     plate_slope = ENV_K
-    for row in range(GROUND_ABOVE_HORIZON, GROUND_H):
+    for row in range(GROUND_H):
         source = ground[row].copy()
-        half = plate_slope * float(row - GROUND_ABOVE_HORIZON) + 2.0
+        half = plate_slope * float(row) + 14.0
         left_edge = int(round(vp_x - half))
         right_edge = int(round(vp_x + half))
         for x in range(max(0, left_edge), min(width, right_edge + 1)):
-            mirrored = 2 * left_edge - x if x <= vp_x else 2 * right_edge - x
+            mirrored = 2 * right_edge - x if row < 42 or x > vp_x else 2 * left_edge - x
             ground[row, x] = source[int(np.clip(mirrored, 0, width - 1))]
     ground[..., 3] = 255.0
 
@@ -358,7 +378,9 @@ def build_backdrop(sprites: list[dict]) -> dict:
     sky_origin = int(round(vp_x)) - SCREEN_W // 2
     strip_w = (width // 16) * 16
     sky_palette = pick_palette(sky.astype(np.int32))
-    sprites.append(emit("sky", sky[:, :strip_w].astype(np.int32), (strip_w, SKY_H), (0, 0), 1, sky_palette))
+    sprites.append(emit("coast", coast[:, :strip_w], (strip_w, 32), (0, 0), 29,
+                        pick_palette(coast)))
+    sprites.append(emit("sky", sky[:, :strip_w].astype(np.int32), (strip_w, 48), (0, 0), 1, sky_palette))
     ground_palette = pick_palette(ground.astype(np.int32))
     sprites.append(emit("ground", ground[:, :strip_w].astype(np.int32), (strip_w, GROUND_H), (0, 0), 2,
                         ground_palette))
@@ -376,14 +398,52 @@ def build_player(sprites: list[dict]) -> dict:
     note_source("player-xr22-sheet.png")
     sheet_src = load_rgba("player-xr22-sheet.png")
     frames = []
+    # Equal tyre span throughout the turn. Different sheet cuts have
+    # radically different antenna heights, so anchor on the axle instead.
     for index in PLAYER_ORDER:
         x0, y0, x1, y1 = PLAYER_BOXES[index]
-        frames.append(fit_sprite(sheet_src[y0:y1 + 1, x0:x1 + 1], PLAYER_FRAME))
-    sheet = np.concatenate(frames, axis=1)
-    palette = pick_palette(sheet)
+        cut = sheet_src[y0:y1 + 1, x0:x1 + 1]
+        mask = (cut[..., 3] >= 128).sum(axis=1)
+        cut = cut[np.where(mask > 22)[0][0]:]
+        sprite = box_resize(cut, 112, 90 if index != 2 else 86)
+        frame = np.zeros((96, 128, 4), dtype=np.int32)
+        frame[-len(sprite):, 8:120] = sprite
+        frames.append(frame)
+    # Four tyre phases, keyed to metres travelled. Only the tread blocks
+    # move, preserving the sidewalls, shocks and underbody.
+    for phase in range(1, 4):
+        for base in frames[:5]:
+            frame = base.copy()
+            for x in (13, 99):
+                tyre = base[66:91, x:x+16]
+                moving = np.roll(tyre, phase * 2, axis=0)
+                keep = (tyre[..., 3] > 0) & (moving[..., 3] > 0)
+                frame[66:91, x:x+16][keep] = moving[keep]
+            frames.append(frame)
+    # A low dithered contact patch. Its width changes independently in air.
+    y, x = np.mgrid[:16, :112]
+    patch = np.zeros((16, 112, 4), dtype=np.int32)
+    d = ((x-55)/54)**2 + ((y-7)/7)**2
+    patch[(d < 1) & (((x+y)%2 == 0) | (d < .58))] = (65, 32, 24, 255)
+    patch[(d < .30)] = (41, 24, 24, 255)
+    sprites.append(emit("shadow", patch, (112, 16), (56, 8), 30, pick_palette(patch)))
+    # Lit brake lenses share the base tiles everywhere except at the lamps.
+    lights = []
+    for frame in frames:
+        lit = frame.copy()
+        red = (lit[..., 0] > 148) & (lit[..., 1] < 104) & (lit[..., 2] < 90)
+        halo = red | np.roll(red, 1, 0) | np.roll(red, -1, 0)
+        lit[halo] = (252, 48, 16, 255)
+        lit[red] = (255, 205, 107, 255)
+        lights.append(lit)
+    burn = race_detail.thrust(frames)
+    sheet = np.concatenate([*frames, *lights, burn], axis=1)
+    palette = ["#080808","#FFF2C6","#FF2710","#9BA3A5","#493530","#44C8FF","#102B50",
+               "#005BCD","#743E25","#08101C","#D08A44","#575559","#0C3E8D","#292027","#996446"]
     sprites.append(emit("player", sheet, PLAYER_FRAME,
                         (PLAYER_FRAME[0] // 2, PLAYER_FRAME[1] - 2), 4, palette,
-                        {"poses": ["neutral", "left", "right", "air", "settled"]}))
+                        {"poses": ["neutral", "left", "right", "air", "settled"],
+                         "tread_phases": 4, "brake_variants": 2, "thrust_frames": 20}))
     return {"frame_world_metres": VEHICLE_FRAME_M, "source_order": PLAYER_ORDER}
 
 
@@ -409,6 +469,11 @@ def build_rivals(sprites: list[dict]) -> dict:
                             (frame[0] // 2, frame[1] - 1), 5, base,
                             {"lod": index}))
 
+    team = [race_detail.livery(img) for img in lods]
+    paint = pick_palette(np.concatenate([l.reshape(1,-1,4) for l in team],axis=1))
+    for index,(frame,art) in enumerate(zip(RIVAL_LODS, team)):
+        sprites.append(emit(f"rival_c{index}",art,frame,(frame[0]//2,frame[1]-1),7,paint,
+                            {"lod":index,"source":"original turquoise livery"}))
     # The second rival is a different machine: the Grok Build red-and-white
     # buggy, cut once and shrunk to each level of detail.
     maverick = grok_props.key_raw("rival_maverick", "checker", "all")
@@ -471,12 +536,6 @@ def build_sign(lines: tuple[str, ...], frame: tuple[int, int]) -> np.ndarray:
     return art
 
 
-def build_gantry(lines: tuple[str, ...], frame: tuple[int, int]) -> np.ndarray:
-    art = fit_sprite(grok_props.key_raw("arch", "checker", "all"), frame)
-    letter_face(art, lines, bright_face(art, 0.4), 1, BOARD_INK)
-    return art
-
-
 def far_frame(frame: tuple[int, int]) -> tuple[int, int]:
     """One column wide, keeping the prop's proportions in tile rows."""
     height = max(16, min(48, (frame[1] * 16 // frame[0] + 15) // 16 * 16))
@@ -489,6 +548,13 @@ def emit_prop(sprites: list[dict], name: str, art: np.ndarray, frame: tuple[int,
     palette = pick_palette(art)
     sprites.append(emit(name, art, frame, (frame[0] // 2, frame[1] - 1),
                         palette_index, palette, dict(extra, world_metres=world)))
+    # Large steel arches pass through the camera's near plane. Continue
+    # scaling after the normal nine-column sprite reaches full size.
+    if name in ("gantry_start", "gantry_finish", "split_gate"):
+        close = np.repeat(np.repeat(art, 2, axis=0), 2, axis=1)
+        close = close[np.arange(144)*160//144][:,np.arange(256)*288//256]
+        sprites.append(emit(f"{name}_close", close, (256, 144), (128, 143),
+                            palette_index, palette, dict(extra, world_metres=world)))
     far = far_frame(frame)
     small = fit_sprite(art, far, pad=1.0)
     sprites.append(emit(f"{name}_far", small, far, (far[0] // 2, far[1] - 1),
@@ -513,9 +579,9 @@ def build_scenery(sprites: list[dict]) -> dict:
         out.append({"name": name, "frame": list(frame), "world_metres": world, "text": list(lines)})
         palette_index += 1
     for name, lines, frame, world in GANTRIES:
-        art = build_gantry(lines, frame)
+        art = race_detail.race_gate(lines[0])
         emit_prop(sprites, name, art, frame, palette_index, world,
-                  {"text": list(lines), "source": "art/raw/grok/arch.jpg"})
+                  {"text": list(lines), "source": "race_detail.py"})
         out.append({"name": name, "frame": list(frame), "world_metres": world, "text": list(lines)})
         palette_index += 1
     for name, raw, background, seeds, frame, world in GROK_PROPS:
@@ -524,6 +590,15 @@ def build_scenery(sprites: list[dict]) -> dict:
                   {"source": f"art/raw/grok/{raw}"})
         out.append({"name": name, "frame": list(frame), "world_metres": world, "grok_raw": raw})
         palette_index += 1
+    for i, (name, frame, world) in enumerate(tour_art.PROPS):
+        emit_prop(sprites, name, tour_art.prop(name, frame), frame, 100+i, world, {"source": "tour_art.py"})
+    for i, (name, lines) in enumerate(tour_art.SIGNS):
+        emit_prop(sprites, name, build_sign(lines, (80,64)), (80,64), 106+i, 4.0,
+                  {"source": "art/raw/grok/billboard_keyed.jpg", "text": list(lines)})
+    emit_prop(sprites, "split_gate", race_detail.race_gate("SPLIT"), (144,80), 109, 10.0,
+              {"source":"race_detail.py"})
+    spray = race_detail.spray()
+    sprites.append(emit("spray",spray,(80,48),(40,46),8,pick_palette(spray),{"source":"race_detail.py"}))
     heli = fit_sprite(grok_props.key_raw("helicopter", "checker", "all"), HELICOPTER_FRAME)
     sprites.append(emit("helicopter", heli, HELICOPTER_FRAME,
                         (HELICOPTER_FRAME[0] // 2, HELICOPTER_FRAME[1] // 2),
@@ -657,8 +732,72 @@ def build_needle(sprites: list[dict]) -> dict:
     return {"frames": NEEDLE_FRAMES}
 
 
-def build_fix() -> dict:
-    sheet = fixfont.build_sheet(gauge_tiles())
+def build_fix(course_map: dict) -> dict:
+    # Bake the changing HUD directly into S-ROM. No racing sprite slots or
+    # per-line columns are spent on the pointer, route or position marker.
+    tiles = {}
+    def stamp(image, start):
+        for y in range(0, len(image), 8):
+            for x in range(0, image.shape[1], 8):
+                tiles[start] = image[y:y+8, x:x+8]
+                start += 1
+
+    dial = np.zeros((56, 56, 4), dtype=np.int32)
+    for code, value in gauge_tiles().items():
+        y, x = divmod(code - fixfont.ART_BASE, 7)
+        dial[y*8:y*8+8, x*8:x*8+8] = value
+    needles = np.asarray(Image.open(SOURCE / "needle.png").convert("RGBA"))
+    for step in range(NEEDLE_FRAMES):
+        frame = np.zeros_like(dial)
+        frame[4:52, 4:52] = needles[:, step*48:step*48+48]
+        solid = dial[..., 3] > 0
+        frame[solid] = dial[solid]
+        # Bezel and rev lamps wrap the dial. All 24 needle states share
+        # these tiles across both race and countdown.
+        y,x=np.mgrid[:56,:56]
+        rr=np.hypot(y-27.5,x-27.5)
+        frame[(rr>26)&(rr<=27.5)] = (*fixfont.MARKERS[6],255)
+        frame[(rr>25)&(rr<=26)] = (*fixfont.MARKERS[8],255)
+        for i in range(10):
+            phase=math.radians(222-i*29)
+            cx,cy=round(27.5+25*math.cos(phase)),round(27.5-25*math.sin(phase))
+            col = (3 if i<6 else 2 if i<8 else 4) if step>i*2+2 else 9
+            frame[cy-1:cy+2,cx-1:cx+2] = (*fixfont.MARKERS[col],255)
+        stamp(frame, 0x400 + step * 49)
+    # Reuse identical tiles across 132 route frames. The 128 KiB fixed
+    # ROM still has room for the full tachometer and all text variants.
+    index = {}
+    for route_map in course_map:
+        route = route_map.pop("pixels")
+        route_map["tiles"] = []
+        for x, y in route_map["points"]:
+            frame = route.copy()
+            frame[y-3:y+4, x-3:x+4] = (*fixfont.MARKERS[6], 255)
+            frame[y-2:y+3, x-2:x+3] = (*fixfont.MARKERS[2], 255)
+            frame[y-1:y+1, x-1:x+1] = (*fixfont.MARKERS[7], 255)
+            codes = []
+            for sy in range(0,32,8):
+                for sx in range(0,64,8):
+                    tile = frame[sy:sy+8,sx:sx+8]
+                    code = index.setdefault(tile.tobytes(), 0x900 + len(index))
+                    if code >= 0xd00:
+                        raise ValueError("route tile overflow")
+                    tiles[code] = tile
+                    codes.append(code)
+            route_map["tiles"].append(codes)
+    # Native graphic furniture for the results board and menu strips.
+    y, x = np.mgrid[:8,:8]
+    for code, marker in enumerate([2, 3, 4]):
+        tile = np.zeros((8, 8, 4), dtype=np.int32)
+        tile[:] = (*fixfont.MARKERS[6], 255)
+        tile[2:6] = (*fixfont.MARKERS[marker], 255)
+        tiles[0xf00 + code] = tile
+    check = np.zeros((8, 8, 4), dtype=np.int32)
+    check[:] = (*fixfont.MARKERS[6], 255)
+    check[((y//4 + x//4) % 2) == 0] = (*fixfont.MARKERS[1], 255)
+    tiles[0xf03] = check
+    race_detail.instrument_art(stamp, tiles)
+    sheet = fixfont.build_sheet(tiles)
     SOURCE.mkdir(parents=True, exist_ok=True)
     path = SOURCE / "font.png"
     Image.fromarray(sheet.astype(np.uint8), "RGBA").save(path)
@@ -671,7 +810,7 @@ def build_fix() -> dict:
 LOGO_PALETTE_INDEX = 22
 MAP_FRAME = (64, 32)
 MAP_PALETTE_INDEX = 23
-MAP_POINTS = 64
+MAP_POINTS = 32
 
 
 def glyph_mask(text: str, scale: int, pitch: int = 8) -> np.ndarray:
@@ -703,7 +842,7 @@ def dilate(mask: np.ndarray, radius: int) -> np.ndarray:
     return out
 
 
-LOGO_FRAME = (224, 112)
+LOGO_FRAME = (256, 144)
 
 
 def build_logo(sprites: list[dict]) -> dict:
@@ -715,10 +854,10 @@ def build_logo(sprites: list[dict]) -> dict:
     return {"frame": list(LOGO_FRAME), "source": "art/raw/grok/logo.jpg"}
 
 
-def course_points() -> list[tuple[float, float]]:
+def course_points(course) -> list[tuple[float, float]]:
     """Top-down course line from the gameplay core's own piece table."""
     text = (ROOT / "src/sim.c").read_text(encoding="utf-8")
-    match = re.search(r"static const TrackPiece pieces\[\] = \{(.*?)\};", text, re.S)
+    match = re.search(r"static const TrackPiece " + course + r"\[\] = \{(.*?)\};", text, re.S)
     if not match:
         raise SystemExit("cannot find the track pieces in src/sim.c")
     pieces = [tuple(int(v) for v in item.split(","))
@@ -738,10 +877,15 @@ def course_points() -> list[tuple[float, float]]:
     return points
 
 
-def build_map(sprites: list[dict]) -> dict:
-    """Course minimap: the leg from start (bottom) to finish (top), lateral
-    drift exaggerated so the bends read at sixty four pixels across."""
-    points = course_points()
+def build_map(sprites: list[dict], course: str) -> dict:
+    """Course minimap: start to finish left to right with bends exaggerated."""
+    points = course_points(course)
+    if len(points) != 513:
+        raise ValueError(f"{course}: {len(points)-1} segments, expected 512")
+    # Remove the overall bearing. Reading accumulated heading on a winding
+    # sprint makes the line nearly diagonal and hides the individual bends.
+    slope = points[-1][0] / points[-1][1]
+    points = [(x - slope * s, s) for x, s in points]
     xs = [p[0] for p in points]
     length = points[-1][1]
     w, h = MAP_FRAME
@@ -750,8 +894,8 @@ def build_map(sprites: list[dict]) -> dict:
     line = np.zeros((h, w), dtype=bool)
     mapped = []
     for x, s in points:
-        px = int(round(4 + (x - min(xs)) / span * (w - 9)))
-        py = int(round(h - 4 - s / length * (h - 8)))
+        px = int(round(4 + s / length * (w - 9)))
+        py = int(round(h - 4 - (x - min(xs)) / span * (h - 8)))
         mapped.append((px, py))
     for (x0, y0), (x1, y1) in zip(mapped, mapped[1:]):
         steps = max(abs(x1 - x0), abs(y1 - y0), 1)
@@ -760,26 +904,28 @@ def build_map(sprites: list[dict]) -> dict:
     line = dilate(line, 1)
     shadow = dilate(line, 1)
     canvas[shadow] = (18, 20, 31, 255)
-    canvas[line] = (99, 220, 239, 255)
+    canvas[line] = (242, 237, 223, 255)
     # start and finish marks
     sx, sy = mapped[0]
     fx, fy = mapped[-1]
     canvas[max(0, sy - 1):sy + 2, max(0, sx - 1):sx + 2] = (123, 223, 134, 255)
     canvas[max(0, fy - 1):fy + 2, max(0, fx - 1):fx + 2] = (255, 91, 69, 255)
-    palette = pick_palette(canvas)
-    sprites.append(emit("course_map", canvas, MAP_FRAME, (0, 0), MAP_PALETTE_INDEX, palette))
+    palette = pick_palette(canvas) + ["#FFC132", "#FFF0C8"]
+    if course == "ensenada":
+        sprites.append(emit("course_map", canvas, MAP_FRAME, (0, 0), MAP_PALETTE_INDEX, palette))
     dot = np.zeros((16, 16, 4), dtype=np.int32)
     dot[6:10, 6:10] = (255, 193, 50, 255)
     dot[7:9, 7:9] = (255, 240, 200, 255)
     dot[10:11, 6:10] = (18, 20, 31, 255)
-    sprites.append(emit("map_dot", dot, (16, 16), (8, 8), MAP_PALETTE_INDEX, palette))
+    if course == "ensenada":
+        sprites.append(emit("map_dot", dot, (16, 16), (8, 8), MAP_PALETTE_INDEX, palette))
     # one map point per slice of the course, for the runtime marker
     table = []
     for i in range(MAP_POINTS + 1):
         s = length * i / MAP_POINTS
         index = min(len(points) - 1, int(s / 8.0))
         table.append(mapped[index])
-    return {"frame": list(MAP_FRAME), "points": table, "length_m": length}
+    return {"frame": list(MAP_FRAME), "points": table, "length_m": length, "pixels": canvas}
 
 
 # -------------------------------------------------------------------- main --
@@ -803,21 +949,22 @@ def emit_c_tables(road: dict, backdrop: dict, scenery: dict, course_map: dict, o
                      f"{geometry['columns_on_screen']}, {geometry['tiles_y']}, "
                      f"{ROAD_PALETTE_BASE + geometry['band']}, {geometry['height']}}},")
     lines[-1] = lines[-1].rstrip(",")
-    lines += ["};", "",
-              "const uint16_t bajanew_road_palette[BAJA_ROAD_BANDS][2][16] = {"]
-    for entry in road["palettes"]:
-        a = ", ".join(f"0x{w:04x}" for w in entry["phase_a"])
-        b = ", ".join(f"0x{w:04x}" for w in entry["phase_b"])
-        lines.append(f"    {{{{{a}}},")
-        lines.append(f"     {{{b}}}}},")
-    lines[-1] = lines[-1].rstrip(",")
+    for table, prefix in (("palette", "phase"), ("shade", "shadow")):
+        lines += ["};", "",
+                  f"const uint16_t bajanew_road_{table}[BAJA_STAGE_COUNT * BAJA_ROAD_BANDS][2][16] = {{"]
+        for entry in [p for r in road for p in r["palettes"]]:
+            a = ", ".join(f"0x{w:04x}" for w in entry[prefix + "_a"])
+            b = ", ".join(f"0x{w:04x}" for w in entry[prefix + "_b"])
+            lines.append(f"    {{{{{a}}},")
+            lines.append(f"     {{{b}}}}},")
+        lines[-1] = lines[-1].rstrip(",")
     lines += ["};", "",
               f"const int16_t bajanew_backdrop_origin_x = {backdrop['origin_x']};",
               f"const int16_t bajanew_ground_y = {backdrop['ground_y']};",
               "",
-              "/* Minimap pixel of each sixty-fourth of the course, x then y. */",
-              "const uint8_t bajanew_map_points[BAJANEW_MAP_POINTS + 1][2] = {",
-              "    " + ", ".join(f"{{{x}, {y}}}" for x, y in course_map["points"]),
+              "/* Minimap pixel of each thirty-second of the course, x then y. */",
+              "const uint16_t bajanew_routes[BAJA_STAGE_COUNT * (BAJANEW_MAP_POINTS + 1)][32] = {",
+              *("    {" + ",".join(map(str, t)) + "}," for m in course_map for t in m["tiles"]),
               "};",
               f"const int16_t bajanew_sky_pan = {backdrop['sky_pan']};",
               f"const int16_t bajanew_ground_pan = {backdrop['ground_pan']};",
@@ -829,7 +976,9 @@ def emit_c_tables(road: dict, backdrop: dict, scenery: dict, course_map: dict, o
         lines.append(f"    {{&ng_asset_{c_identifier(name)}_frames[0], {int(round(world * 256))}}},")
     for name, _raw, _bg, _seeds, _frame, world in GROK_PROPS:
         lines.append(f"    {{&ng_asset_{c_identifier(name)}_frames[0], {int(round(world * 256))}}},")
-    lines[-1] = lines[-1].rstrip(",")
+    for name, _, world in tour_art.PROPS + [(n, t, 4.0) for n,t in tour_art.SIGNS]:
+        lines.append(f"    {{&ng_asset_{name}_frames[0], {int(round(world * 256))}}},")
+    lines.append("    {&ng_asset_split_gate_frames[0], 2560}")
     lines += ["};", "", "const BajanewSpriteDef bajanew_scenery_far[BAJA_SCENERY_KINDS] = {"]
     for name, _cell, _frame, world in SCENERY:
         lines.append(f"    {{&ng_asset_{c_identifier(name)}_far_frames[0], {int(round(world * 256))}}},")
@@ -837,10 +986,12 @@ def emit_c_tables(road: dict, backdrop: dict, scenery: dict, course_map: dict, o
         lines.append(f"    {{&ng_asset_{c_identifier(name)}_far_frames[0], {int(round(world * 256))}}},")
     for name, _raw, _bg, _seeds, _frame, world in GROK_PROPS:
         lines.append(f"    {{&ng_asset_{c_identifier(name)}_far_frames[0], {int(round(world * 256))}}},")
-    lines[-1] = lines[-1].rstrip(",")
+    for name, _, world in tour_art.PROPS + [(n, t, 4.0) for n,t in tour_art.SIGNS]:
+        lines.append(f"    {{&ng_asset_{name}_far_frames[0], {int(round(world * 256))}}},")
+    lines.append("    {&ng_asset_split_gate_far_frames[0], 2560}")
     lines += ["};", "",
-              "const BajanewSpriteDef bajanew_rival[2][BAJANEW_RIVAL_LODS] = {"]
-    for side in ("a", "b"):
+              "const BajanewSpriteDef bajanew_rival[3][BAJANEW_RIVAL_LODS] = {"]
+    for side in ("a", "b", "c"):
         entries = ", ".join(
             f"{{&ng_asset_rival_{side}{i}_frames[0], {int(round(VEHICLE_FRAME_M * 256))}}}"
             for i in range(len(RIVAL_LODS)))
@@ -862,10 +1013,11 @@ def emit_c_tables(road: dict, backdrop: dict, scenery: dict, course_map: dict, o
               ""]
     (out_dir / "bajanew_assets.c").write_text("\n".join(lines), encoding="utf-8")
     # RAM the strip layers need for their prebuilt tile map words.
-    words = sum(g["tiles_x"] * g["tiles_y"] * 2 for g in bands)
+    words = 0  # Road maps now stream directly from program ROM.
     words += backdrop["strip_width"] // 16 * (backdrop["sky_height"] // 16) * 2
     words += backdrop["strip_width"] // 16 * (backdrop["ground_height"] // 16) * 2
-    road_slots = 21 + 21 + sum(g["columns_on_screen"] for g in bands)
+    words += (tour_art.PANORAMA_WIDTH - backdrop["strip_width"]) // 16 * 2 * 2
+    road_slots = 21 * 3 + sum(g["columns_on_screen"] for g in bands)
     (out_dir / "bajanew_assets_config.h").write_text(
         "/* Generated by tools/build_assets.py.  Do not edit. */\n"
         "#ifndef BAJANEW_ASSETS_CONFIG_H\n#define BAJANEW_ASSETS_CONFIG_H\n"
@@ -876,29 +1028,32 @@ def emit_c_tables(road: dict, backdrop: dict, scenery: dict, course_map: dict, o
 
 def main() -> None:
     sprites: list[dict] = []
-    road = build_road(sprites)
+    road = [build_road(sprites, i) for i in range(4)]
     backdrop = build_backdrop(sprites)
+    for i,name in enumerate(tour_art.NAMES):
+        for j, (layer, pixels) in enumerate(zip(("sky", "coast", "ground"), tour_art.panorama(name))):
+            sprites.append(emit(name+"_"+layer, pixels, (pixels.shape[1], pixels.shape[0]),
+                                (0,0), 86+i*3+j, pick_palette(pixels), {"source":"tour_art.py"}))
     splash = build_splash(sprites)
     drivers = build_drivers(sprites)
     player = build_player(sprites)
     rivals = build_rivals(sprites)
     scenery = build_scenery(sprites)
     logo = build_logo(sprites)
-    course_map = build_map(sprites)
+    course_map = [build_map(sprites, name) for name in ("ensenada","guadalupe","ojos","felipe")]
     needle = build_needle(sprites)
-    fix = build_fix()
+    fix = build_fix(course_map)
 
     manifest = {
         "format": 2,
         "art_policy": {
             "mode": "bajanew_approved_originals",
             "note": "The approved raws under art/ and the hand-authored FIX "
-                    "glyphs are the shipping sources; any new art is generated "
-                    "with Greg's Grok Build account and retained raw under art/.",
+                    "glyphs are combined with original procedural terrain and roadside sprites.",
             "native_resolution": "320x224",
             "resampling": "area_average_downscale_then_exact_palette_index",
         },
-        "c_rom_bytes_per_chip": 1048576,
+        "c_rom_bytes_per_chip": 4194304,
         "s_rom_bytes": 131072,
         "fix_source": "source/font.png",
         "fix_palette": FIX_PALETTE,
@@ -914,7 +1069,7 @@ def main() -> None:
         "scenery": scenery, "logo": logo, "course_map": course_map, "needle": needle, "fix": fix,
         "sources": record["sources"], "sheets": record["sheets"],
     })
-    columns = road["on_screen_columns"]
+    columns = road[0]["on_screen_columns"]
     print(json.dumps({"sprites": len(sprites),
                       "road_columns_on_screen": columns,
                       "fix_glyphs": fix["glyphs"]}, sort_keys=True))

@@ -43,7 +43,7 @@ def main() -> None:
         environment["BAJANEW_SCREENSHOT"] = str(args.screenshot.resolve())
         command = [
             args.mame,
-            "puzzledp",
+            "neodrift",
             "-rompath",
             f"{args.rom_dir.resolve()};{args.bios_dir.resolve()}",
             "-bios",
@@ -107,7 +107,7 @@ def main() -> None:
         "observations": result,
         "screenshot": str(args.screenshot),
         "screenshot_sha256": sha256(args.screenshot),
-        "rom_sha256": sha256(args.rom_dir / "puzzledp.zip"),
+        "rom_sha256": sha256(args.rom_dir / "neodrift.zip"),
         "width": 320,
         "height": 224,
         "colors": colors,

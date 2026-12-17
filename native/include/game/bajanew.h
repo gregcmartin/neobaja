@@ -32,7 +32,7 @@ typedef struct BajanewDrawItem {
     uint8_t zoom_x;
     uint8_t zoom_y;
     uint8_t flags;
-    uint8_t palette;
+    uint8_t priority;
 } BajanewDrawItem;
 
 /* The renderer never writes gameplay state.  Everything below is presentation
@@ -49,6 +49,7 @@ typedef struct BajanewGame {
     /* The backdrop and the road own fixed hardware sprites beneath everything
      * the renderer places, so a frame costs them only the words that moved. */
     NgStripLayer sky;
+    NgStripLayer coast;
     NgStripLayer ground;
     NgStripLayer road[BAJA_ROAD_BANDS];
     uint16_t strip_table[BAJANEW_STRIP_WORDS];
@@ -62,9 +63,8 @@ typedef struct BajanewGame {
     /* Sound: what the driver was last told, and effects waiting to be sent. */
     uint8_t audio_engine_step;
     uint8_t audio_music;
-    uint8_t audio_pending;
+    uint16_t audio_pending;
     uint8_t audio_phase;
-    uint16_t audio_air_timer;
     uint32_t frame;
     int16_t sky_pan;
     int16_t ground_pan;
@@ -76,9 +76,19 @@ typedef struct BajanewGame {
     BajaFp progress_scale;
     uint32_t fix_dirty;
     uint32_t fix_written;
-    uint16_t best_frames;
+    uint32_t best_tour;
+    uint32_t best_frames[BAJA_STAGE_COUNT];
+    uint32_t best_splits[BAJA_STAGE_COUNT][3];
+    uint8_t best_now;
+    uint8_t last_slide;
+    uint8_t last_boost;
+    uint8_t last_driver;
+    uint8_t loaded_stage;
+    uint8_t charged;
     uint8_t initialized;
-    uint8_t reserved[3];
+    uint16_t tap_edges;
+    uint16_t dial_key;
+    uint8_t hold_instruments;
 } BajanewGame;
 
 void bajanew_game_init(BajanewGame *game);

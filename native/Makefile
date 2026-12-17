@@ -51,18 +51,26 @@ TARGET_OBJECTS := $(TARGET_ENGINE_OBJECTS) $(BUILD)/m68k/game/sim.o \
 TARGET_CRT := $(BUILD)/m68k/crt0.o
 TARGET_ELF := $(BUILD)/m68k/bajanew.elf
 TARGET_RAW := $(BUILD)/m68k/bajanew.p
-ROM_ZIP := $(ROMDIR)/puzzledp.zip
+ROM_ZIP := $(ROMDIR)/neodrift.zip
 
-.PHONY: all assets audio host rom verify renderer-check mame-smoke mame-keyboard mame-controls mame-profile play clean
+.PHONY: all assets audio host rom verify renderer-check course-check stress mame-smoke mame-keyboard mame-controls mame-race mame-tour mame-profile play clean
 
 all: host rom verify
 
 # BAJANEW compiles its own approved artwork, its own Z80 driver and its own
 # V-ROM content.
-assets:
+assets: $(GEN)/.compiled
+
+# On a clean checkout make must know how to create these before it searches
+# for a generated object rule, including when using parallel builds.
+$(GEN)/assets.c $(GEN)/bajanew_assets.c $(GEN)/road_maps.inc $(GEN)/assets.h $(GEN)/bajanew_assets_config.h: $(GEN)/.compiled
+	@test -f $@
+
+$(GEN)/.compiled: $(addprefix $(ROOT)/tools/,build_assets.py compile_cartridge.py road_strips.py tour_art.py race_detail.py bajaart.py grok_props.py fixfont.py) $(ROOT)/src/sim.c $(ROOT)/include/baja/sim.h $(FORGE68)/tools/ngasset.py $(wildcard $(ROOT)/art/raw/grok/* $(ROOT)/art/raw/openai/*/*) $(ROOT)/art/raw/user/devsplashlogo.jpg
 	@mkdir -p $(GEN)
 	$(PYTHON) $(ROOT)/tools/build_assets.py
-	@$(PYTHON) $(FORGE68)/tools/ngasset.py $(ROOT)/assets/manifest.json --output $(GEN) > $(GEN)/asset_compile.json
+	@$(PYTHON) $(ROOT)/tools/compile_cartridge.py > $(GEN)/asset_compile.json
+	@touch $@
 
 # Samples and the V-ROM, then the songs and tables the driver includes, then
 # the driver itself.  The assembler resolves the include from its working
@@ -90,19 +98,42 @@ rom: $(ROM_ZIP)
 
 # The flush optimisation is only allowed to skip work the hardware would not
 # have noticed, so prove it against a build with the fast paths compiled out.
-renderer-check: | assets
+renderer-check: $(GEN)/courses.inc | assets
 	$(PYTHON) $(ROOT)/tools/verify_renderer.py
 
-verify: $(ROM_ZIP) host renderer-check
+$(BUILD)/host/game/test_race_render.o: $(ROOT)/tests/test_race_render.c | assets
+	@mkdir -p $(dir $@)
+	$(HOST_CC) $(HOST_CFLAGS) -c $< -o $@
+
+$(BUILD)/test_race_render: $(filter-out $(BUILD)/host/game/host_main.o,$(HOST_OBJECTS)) $(BUILD)/host/game/test_race_render.o
+	$(HOST_CC) $(HOST_CFLAGS) $^ -o $@
+
+stress: $(BUILD)/test_race_render
+	$(BUILD)/test_race_render
+
+$(BUILD)/host/test_packed: $(ROOT)/tests/test_sim.c $(ROOT)/src/sim.c $(GEN)/courses.inc
+	@mkdir -p $(dir $@)
+	$(HOST_CC) -std=c11 -O2 $(WARNINGS) $(INCLUDES) -DBAJA_PACKED_COURSES $(filter %.c,$^) -o $@
+
+course-check: $(BUILD)/host/test_packed
+	$(BUILD)/host/test_packed
+
+verify: $(ROM_ZIP) host renderer-check course-check stress
 	$(PYTHON) $(ROOT)/tools/verify_rom.py --rom-dir $(ROMDIR) \
 		--elf $(TARGET_ELF) --asset-report $(GEN)/asset_report.json \
 		--audio-report $(AUDIO)/gen/audio_report.json \
 		--render-report $(BUILD)/evidence/bajanew-host.json \
 		--size-tool $(M68K_SIZE)
 
-mame-smoke: verify
+# The SDK smoke checker hardcodes its demo driver and its archive name.
+# Adapt those two strings in the build directory, keeping the SDK pinned.
+$(BUILD)/tour_smoke.py: $(FORGE68)/tools/run_mame_smoke.py
+	@mkdir -p $(BUILD)
+	sed 's/puzzledp/neodrift/g' $< > $@
+
+mame-smoke: verify $(BUILD)/tour_smoke.py
 	@test -n "$(MAME_BIOS_DIR)" || (echo "Set MAME_BIOS_DIR to the directory containing neogeo.zip" && exit 2)
-	$(PYTHON) $(FORGE68)/tools/run_mame_smoke.py --mame "$(MAME)" \
+	$(PYTHON) $(BUILD)/tour_smoke.py --mame "$(MAME)" \
 		--rom-dir $(ROMDIR) --bios-dir "$(MAME_BIOS_DIR)" \
 		--script $(FORGE68)/tools/mame_smoke.lua \
 		--screenshot $(BUILD)/evidence/bajanew-mame.png \
@@ -126,18 +157,43 @@ mame-controls: verify
 		--screenshot $(BUILD)/evidence/bajanew-controls.png \
 		--output $(BUILD)/evidence/bajanew-controls.json
 
+RACE_DIR := $(abspath $(BUILD)/evidence/race)
+mame-race: $(ROM_ZIP)
+	@test -n "$(MAME_BIOS_DIR)" || (echo "Set MAME_BIOS_DIR to the directory containing neogeo.zip" && exit 2)
+	@mkdir -p "$(RACE_DIR)"
+	@BAJA_RACE_DIR="$(RACE_DIR)" $(MAME) neodrift -rompath "$(abspath $(ROMDIR));$(abspath $(MAME_BIOS_DIR))" \
+		-bios euro -skip_gameinfo -video none -sound none -nothrottle -seconds_to_run 390 \
+		-autoboot_script $(ROOT)/tools/mame_race.lua -ctrlrpath "$(abspath $(ROOT)/mame/ctrlr)" -ctrlr bajanew \
+		-cfg_directory "$(RACE_DIR)/cfg" -nvram_directory "$(RACE_DIR)/nvram" >"$(RACE_DIR)/log" 2>&1 || \
+		{ tail -20 "$(RACE_DIR)/log"; exit 1; }
+	@grep '^RACE' "$(RACE_DIR)/log" || tail -12 "$(RACE_DIR)/log"
+	@grep -q '^RACE_PASS ' "$(RACE_DIR)/log"
+
+TOUR_DIR := $(abspath $(BUILD)/evidence/tour)
+mame-tour: $(ROM_ZIP)
+	@test -n "$(MAME_BIOS_DIR)" || (echo "Set MAME_BIOS_DIR to the directory containing neogeo.zip" && exit 2)
+	@mkdir -p "$(TOUR_DIR)"
+	@BAJA_LEG_ADDR=0x$$($(M68K_NM) $(TARGET_ELF) | awk '/ bajanew_leg$$/{print $$1}') \
+		BAJA_TOUR_DIR="$(TOUR_DIR)" $(MAME) neodrift -rompath "$(abspath $(ROMDIR));$(abspath $(MAME_BIOS_DIR))" \
+		-bios euro -skip_gameinfo -video none -sound none -wavwrite "$(TOUR_DIR)/tour.wav" -nothrottle -seconds_to_run 500 \
+		-autoboot_script $(ROOT)/tools/mame_tour.lua -ctrlrpath "$(abspath $(ROOT)/mame/ctrlr)" -ctrlr bajanew \
+		-cfg_directory "$(TOUR_DIR)/cfg" -nvram_directory "$(TOUR_DIR)/nvram" >"$(TOUR_DIR)/log" 2>&1 || \
+		{ tail -20 "$(TOUR_DIR)/log"; exit 1; }
+	@grep '^TOUR' "$(TOUR_DIR)/log" || tail -12 "$(TOUR_DIR)/log"
+	@grep -q '^TOUR_PASS ' "$(TOUR_DIR)/log"
+
 # Price each stage of the frame in 68000 cycles while racing.  LEVEL peels
 # layers off the scene (see bajanew_render_level in game.c).
 mame-profile: $(ROM_ZIP)
 	@test -n "$(MAME_BIOS_DIR)" || (echo "Set MAME_BIOS_DIR to the directory containing neogeo.zip" && exit 2)
 	BAJANEW_STAGE_ADDR=0x$$($(M68K_NM) $(TARGET_ELF) | awk '/ bajanew_stage$$/{print $$1}') \
-	BAJANEW_LEVEL=$(LEVEL) $(MAME) puzzledp -rompath "$(abspath $(ROMDIR));$(abspath $(MAME_BIOS_DIR))" \
+	BAJANEW_LEVEL=$(LEVEL) $(MAME) neodrift -rompath "$(abspath $(ROMDIR));$(abspath $(MAME_BIOS_DIR))" \
 		-bios euro -skip_gameinfo -sound none -video none -nothrottle -seconds_to_run 90 \
 		-autoboot_script $(ROOT)/tools/mame_stages.lua 2>&1 | grep -E "^STAGE"
 
 play: verify
 	@test -n "$(MAME_BIOS_DIR)" || (echo "Set MAME_BIOS_DIR to the directory containing neogeo.zip" && exit 2)
-	$(MAME) puzzledp -rompath "$(abspath $(ROMDIR));$(abspath $(MAME_BIOS_DIR))" \
+	$(MAME) neodrift -rompath "$(abspath $(ROMDIR));$(abspath $(MAME_BIOS_DIR))" \
 		-bios euro -skip_gameinfo -ctrlrpath "$(abspath $(ROOT)/mame/ctrlr)" \
 		-ctrlr bajanew
 
@@ -169,9 +225,14 @@ $(BUILD)/m68k/engine/%.o: $(FORGE68)/engine/%.c | assets
 	@mkdir -p $(dir $@)
 	$(M68K_CC) $(M68K_CFLAGS) -c $< -o $@
 
-$(BUILD)/m68k/game/sim.o: $(ROOT)/src/sim.c | assets
+$(GEN)/courses.inc: $(ROOT)/src/sim.c $(ROOT)/include/baja/sim.h $(ROOT)/tools/pack_courses.c
+	@mkdir -p $(GEN) $(BUILD)/host
+	$(HOST_CC) -std=c11 -O2 $(WARNINGS) -I$(ROOT)/include $(ROOT)/tools/pack_courses.c $< -o $(BUILD)/host/pack_courses
+	$(BUILD)/host/pack_courses > $@.tmp && mv $@.tmp $@
+
+$(BUILD)/m68k/game/sim.o: $(ROOT)/src/sim.c $(GEN)/courses.inc | assets
 	@mkdir -p $(dir $@)
-	$(M68K_CC) $(M68K_CFLAGS) -c $< -o $@
+	$(M68K_CC) $(M68K_CFLAGS) -DBAJA_PACKED_COURSES -c $< -o $@
 
 $(BUILD)/m68k/game/game.o: $(ROOT)/native/game.c | assets
 	@mkdir -p $(dir $@)
@@ -211,14 +272,10 @@ $(TARGET_ELF): $(TARGET_CRT) $(TARGET_OBJECTS) $(ROOT)/native/link.ld
 $(TARGET_RAW): $(TARGET_ELF)
 	$(M68K_OBJCOPY) -O binary -S $< $@
 
-$(ROM_ZIP): $(TARGET_RAW) $(AUDIO)/m1.bin | assets
-	@mkdir -p $(ROMDIR)
-	$(PYTHON) $(FORGE68)/tools/rompack.py --p-raw $(TARGET_RAW) \
-		--s1 $(GEN)/s1.bin --m1 $(AUDIO)/m1.bin \
-		--v1 $(AUDIO)/gen/v1.bin --c1 $(GEN)/c1.bin --c2 $(GEN)/c2.bin \
-		--output $(ROMDIR)
+$(ROM_ZIP): $(TARGET_RAW) $(AUDIO)/m1.bin $(GEN)/.compiled $(ROOT)/tools/pack_tour.py
+	$(PYTHON) $(ROOT)/tools/pack_tour.py $(TARGET_RAW) $(GEN) $(AUDIO) $@
 
--include $(HOST_OBJECTS:.o=.d) $(TARGET_OBJECTS:.o=.d)
+-include $(BUILD)/host/game/test_race_render.d $(HOST_OBJECTS:.o=.d) $(TARGET_OBJECTS:.o=.d)
 
 clean:
 	rm -rf $(BUILD)

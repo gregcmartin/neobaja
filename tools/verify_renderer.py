@@ -38,7 +38,7 @@ def build(name: str, extra: list[str]) -> Path:
 
 
 def main() -> None:
-    fast = subprocess.run([str(build("fast", []))], capture_output=True, text=True, check=True)
+    fast = subprocess.run([str(build("fast", ["-DBAJA_PACKED_COURSES"]))], capture_output=True, text=True, check=True)
     full = subprocess.run([str(build("full", ["-DNG_RENDERER_NO_RUN_REUSE"]))],
                           capture_output=True, text=True, check=True)
     fast_lines = fast.stdout.splitlines()

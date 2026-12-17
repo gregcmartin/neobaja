@@ -15,7 +15,7 @@
 ;   $20          stop music
 ;   $21-$2F      play song n
 ;   $30          engine off
-;   $31-$6F      engine pitch step 0..62 (ADPCM-B loop, delta-N from a table)
+;   $31-$6F      engine pitch step 0..62 (continuous FM)
 ;
 ; Sequencer event bytes per channel stream:
 ;   $00-$5F note on (semitones from C1)   $60 note off
@@ -168,8 +168,10 @@ dispatch:
         jr      c,dispatch_done
         cp      #0x20
         jp      c,play_effect       ; $10-$1F
+        cp      #0x25
+        jp      c,music_start       ; $21-$24
         cp      #0x31
-        jp      c,music_start       ; $21-$2F
+        jr      c,dispatch_done
         cp      #0x70
         jp      c,engine_pitch      ; $31-$6F
 dispatch_done:
@@ -343,77 +345,64 @@ bit_ready:
         jp      ym_b_write
 
 ; --------------------------------------------------------------- engine --
+; The cartridge has one shared V region. Use a sustained FM motor so
+; no separate delta-T bank is needed. The organ part keeps counting time
+; while racing and resumes on its next note at pause or the flag.
 engine_off:
         xor     a
         ld      (ENGINE_STEP),a
-        ld      de,#0x1001
-        jp      ym_a_write
+        ld      de,#0x2805
+        call    ym_a_write
+        ld      a,(CH_STATE+22)     ; music channel 2, instrument
+        cp      #8
+        ret     nc
+        ld      c,#2
+        jp      load_instrument
 
-; A = $31 + step.  Delta-N from the table; the loop is (re)started only when
-; the engine was off, so a pitch change never restarts the sample.
 engine_pitch:
         sub     #0x31
+        add     a,a
+        push    af
+        ld      a,(ENGINE_STEP)
+        or      a
+        jr      nz,engine_set_pitch
+        ld      de,#0x2805
+        call    ym_a_write
+        ld      c,#2
+        ld      a,#4                ; motor patch
+        call    load_instrument
+engine_set_pitch:
+        pop     af
         ld      hl,#engine_pitch_table
         ld      c,a
         ld      b,#0
         add     hl,bc
-        add     hl,bc
+        ld      d,#0xa5
         ld      e,(hl)
         inc     hl
-        ld      d,(hl)
-        push    de
+        call    ym_b_write
+        ld      d,#0xa1
+        ld      e,(hl)
+        call    ym_b_write
         ld      a,(ENGINE_STEP)
         or      a
-        jr      nz,engine_set_pitch
-        ; Start the loop: reset, addresses, level, pan, then start with repeat.
-        ld      de,#0x1001
-        call    ym_a_write
-        ld      de,#0x11c0
-        call    ym_a_write
-        ld      a,(engine_start)
-        ld      e,a
-        ld      d,#0x12
-        call    ym_a_write
-        ld      a,(engine_start+1)
-        ld      e,a
-        ld      d,#0x13
-        call    ym_a_write
-        ld      a,(engine_end)
-        ld      e,a
-        ld      d,#0x14
-        call    ym_a_write
-        ld      a,(engine_end+1)
-        ld      e,a
-        ld      d,#0x15
-        call    ym_a_write
-        ld      a,(engine_level)
-        ld      e,a
-        ld      d,#0x1b
-        call    ym_a_write
-        ld      de,#0x1c80
-        call    ym_a_write
-        ld      de,#0x1c00
-        call    ym_a_write
-        pop     de
-        push    de
-        call    engine_write_delta
-        ld      de,#0x1090
-        call    ym_a_write
-        pop     de
-        ld      a,#1
+        ret     nz                  ; change pitch, keep oscillator phase
+        inc     a
         ld      (ENGINE_STEP),a
-        ret
-engine_set_pitch:
-        pop     de
-engine_write_delta:
-        ; DE = delta-N: $19 low, $1A high.
-        push    de
-        ld      d,#0x19
-        call    ym_a_write
-        pop     de
-        ld      e,d
-        ld      d,#0x1a
+        ld      de,#0x28f5
         jp      ym_a_write
+
+; Nonzero when the motor owns the organ voice. Preserve B and HL.
+motor_owns_voice:
+        ld      a,c
+        cp      #2
+        jr      z,check_motor
+        xor     a
+        ret
+check_motor:
+        ld      a,(ENGINE_STEP)
+        or      a
+        ret
 
 ; ---------------------------------------------------------------- music --
 music_stop:
@@ -608,6 +597,8 @@ fm_key_low:
 ; A = semitone from C1, C = channel.
 note_on:
         ld      b,a
+        call    motor_owns_voice
+        ret     nz
         ld      a,c
         cp      #4
         jp      nc,ssg_note_on
@@ -669,6 +660,8 @@ fm_octave_done:
         jp      ym_a_write
 
 note_off:
+        call    motor_owns_voice
+        ret     nz
         ld      a,c
         cp      #4
         jr      nc,ssg_note_off
@@ -714,6 +707,8 @@ ssg_note_on:
         jp      ym_a_write
 
 ssg_note_off:
+        call    motor_owns_voice
+        ret     nz
         ld      a,c
         sub     #4
         add     a,#0x08
@@ -789,6 +784,8 @@ decay_write:
 ; Instruments are 32 bytes each: 28 operator bytes, FB/ALG, L/R, two spare.
 load_instrument:
         ld      b,a
+        call    motor_owns_voice
+        ret     nz
         ld      a,c
         cp      #4
         ret     nc

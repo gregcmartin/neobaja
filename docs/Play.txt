@@ -1,0 +1,22 @@
+BAJA OUTRUN   /   BAJA TOUR
+
+Get goneo from https://github.com/gregcmartin/goneogeo
+Open roms/neodrift.zip in goneo. Keep the game zipped and separate from
+other games. The cartridge layout determines the emulator window title.
+
+On a Mac, Play-Goneo.command looks for ~/Desktop/goneogeo/goneo. Set
+GONEO to the path of your executable to use another location.
+
+At the NeoOpenBIOS menu, press Z. Wait for the title screen and press 1.
+Pick Ensenada for a four-stage tour. Up and Down change courses. Left
+and Right pick a driver. Press 1 to confirm.
+
+  Arrows     Steer
+  Z          Press on amber for a quick start. Hold for gas, lift to coast.
+  X          Brake. Tap while turning to slide, straighten for a turbo.
+  C          Boost with the gas held when the charge bar is full.
+  1          Pause or resume. While paused, X retries and Up opens setup.
+  Esc        Exit goneo.
+
+After the flag press Z for the next stage, 1 to retry or X to change setup.
+Full guide and credits at https://github.com/gregcmartin/neobaja

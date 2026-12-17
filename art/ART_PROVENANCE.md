@@ -77,3 +77,81 @@ dial with rim, ticks, red line and numerals from the game's typeface, the
 needle sprite carrying the dark centre); the Grok Build gauge face is no
 longer converted.  The road surface takes a warm colour grade in
 `tools/road_strips.py` (`WARM_GAIN`, `WARM_GAMMA`) after rectification.
+
+## Ensenada rework, 2026-12-16
+
+This revision converts the already approved artwork again. There were no
+new image generation sessions. Original prompt records, provider names,
+raw images and raw hashes remain unchanged. Historical converter names
+above describe earlier work. The active entry points are
+`tools/build_assets.py` and `tools/compile_cartridge.py`.
+
+- The OpenAI directory named above provides `player-xr22-sheet.png`,
+  `rival-orange-sheet.png`, `max-cruz-select-v2.png`,
+  `ensenada-props.png` and `ensenada-full-environment.png`.
+  The latter supplies separate sky, coast and hillside layers. The sky
+  replaces a baked sun with sky from the same plate so the sun can move
+  independently. Max and Cruz have hand-set 8 and 6 race bibs.
+- The existing Grok Build set under `art/raw/grok/` supplies the logo,
+  road plate, red rival, trackside props, sun and dust. The splash alone
+  comes from the developer-supplied `devsplashlogo.jpg`.
+- `tools/road_strips.py` rectifies eight metres of the approved road and
+  builds a sixteen-metre travel cycle with seeded gravel, six ruts, loose
+  berms and depth filtering. Seed 8106 fixes the stone pattern. The
+  converter emits 19 bands with 32 different offsets per band.
+- Five vehicle poses combine with four tread phases and two brake states.
+  Contact shadow, tire motion, brake lights, dial, map, bibs and typography
+  use deterministic conversion or code. These additions have no separate
+  model or prompt. The fixed layer stores 24 dial angles and 33 route states.
+- `assets/manifest.json` declares the sheets, dimensions, palettes and
+  clips. The build emits `build/assets/CONVERSION.json` and
+  `build/assets/generated/asset_report.json`. Exact tile reuse keeps
+  unflipped tile attributes stable for streaming the road from program ROM.
+
+From the project root, `shasum -a 256 -c art/ENSENADA.sha256` checks the
+developer JPEG, the manifest and every input sheet used in this build.
+The two provider directories retain their respective `SHA256SUMS` files.
+No primary mockup or secondary screenshot is a conversion input.
+
+## Baja Tour expansion, 2026-12-17
+
+The three added legs use original procedural pixel art. No image model,
+external art provider, screenshot or mockup supplied the new pixels. Existing
+vehicles, character art, effects and shared scenery use the approved sources
+documented above. The team splash is the same supplied JPEG, now under
+`art/raw/user/devsplashlogo.jpg`. Its SHA-256 is
+`6e01d4f3fdb9daaa6feb90b52ab0497e3f26b5191c6ac205b0efeed1ed6eeba1`.
+
+- `tools/tour_art.py` draws the three new sky, panorama and ground layers
+  in indexed colour, plus roadside vegetation, markers and course signs.
+  The deterministic generators use seeds 910 and 411 plus the scene index.
+- `tools/road_strips.py` builds 19 road bands with 32 travel offsets per
+  course. Its gravel seed is 8106 plus 197 times the zero-based stage.
+- `tools/build_assets.py` converts the layers, near and far props and FIX
+  tiles. It derives 33 map states for each of the four course layouts from
+  their own bend tables. `tools/compile_cartridge.py` packs the tiles and
+  generates moonlit palettes for shared sprites. Daylight restores their
+  original palette words.
+- `art/TOUR.sha256` covers the current manifest, developer JPEG and all
+  sheet inputs to the cartridge compiler. `art/ENSENADA.sha256` records the
+  earlier single-stage build and its original paths.
+
+## Baja Tour race detail and title, 2026-12-17
+
+The title view combines the approved logo, portraits and vehicle art with
+original lettering, gravel and checkered strips. The pictures in `docs/`
+are unretouched 320 × 224 frames from this cartridge in goneo. The game
+never loads a screenshot as artwork.
+
+- `tools/race_detail.py` draws the new ribbon lettering, turn and jump
+  symbols, launch lamps, charge meter, speed lines, flags, rear warnings,
+  gate assemblies, harbor details and gravel spray. The spray and harbor
+  use fixed seeds 2890 and 366. The third opponent uses the first rival's
+  shape with a separate turquoise and lime paint scheme. The exhaust art
+  uses individual mounting points for each approved vehicle pose.
+- `tools/road_strips.py` adds tread impressions and a raised, broken edge
+  to the gravel. `tools/build_assets.py` computes sunlight and shade for both
+  phases of every strip, packs large and small gate sheets, and composites
+  24 tachometer frames with rev lamps into the FIX sheet.
+- `art/TOUR.sha256` records the revised compiler inputs. The ROM checksum
+  is in `roms/SHA256SUMS`. No external illustrations or prompts were added.

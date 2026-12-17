@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Synthesise BAJANEW's sample content and compile it into the V-ROM.
 
-Every sample is generated deterministically here - the engine loop, contact
+Every sample is generated deterministically here - contact
 and crash noise, the landing thump, the countdown beeps - then encoded by the
 SDK's ADPCM compiler.  Nothing is recorded from a third party.
 """
@@ -23,31 +23,11 @@ WAV = OUT / "wav"
 
 # Command numbers shared with the driver and the game.
 EFFECT_BASE = 0x10
-ENGINE_COMMAND = 0x31
 
 
 def normalise(pcm: list[float], peak: float) -> list[int]:
     top = max(1e-6, max(abs(v) for v in pcm))
     return [int(round(v / top * peak * 32767)) for v in pcm]
-
-
-def engine_loop() -> list[int]:
-    """Eight periods of a rough four-stroke idle: harmonics that fall off
-    slowly, a soft exhaust pop each period, and a little grit."""
-    period = 320   # eight periods make exactly five 256-byte pages: a seamless loop
-    periods = 8
-    rng = random.Random(7)
-    out = []
-    for i in range(period * periods):
-        t = (i % period) / period
-        v = 0.0
-        for k in range(1, 11):
-            v += math.sin(2 * math.pi * k * t + 0.4 * k) / (k ** 0.85)
-        pop = math.exp(-t * 18.0) * math.sin(2 * math.pi * 6.0 * t)
-        v += 0.9 * pop
-        v += 0.12 * (rng.random() * 2 - 1)
-        out.append(v)
-    return normalise(out, 0.7)
 
 
 def noise_burst(seconds: float, decay: float, seed: int, lowpass: int = 1,
@@ -83,6 +63,36 @@ def tone(seconds: float, hz: float, attack: float = 0.004, release: float = 0.03
     return normalise(out, 0.8)
 
 
+def motor_sweep(seconds: float, overtaking: bool) -> list[int]:
+    """Pitch bend from an adjacent exhaust, or a rising intake under boost."""
+    rng = random.Random(82)
+    signal = []
+    phase = hiss = 0.0
+    for i in range(int(seconds * RATE)):
+        u = i / (seconds * RATE)
+        hz = 108 + 140 / (1 + math.exp(18 * (u - .48))) if overtaking else 88 + 210 * u
+        phase += 2 * math.pi * hz / RATE
+        hiss += (rng.uniform(-1, 1) - hiss) * (.23 + .16 * u)
+        env = math.sin(math.pi * u) ** (3 if overtaking else .75)
+        motor = math.sin(phase) + .44 * math.sin(phase * 2) + .19 * math.sin(phase * 5)
+        signal.append(env * (motor + (1.4 if overtaking else 3.0) * hiss))
+    return normalise(signal, .80)
+
+
+def chime(notes: list[int], seconds: float) -> list[int]:
+    """Short two-voice arpeggios for menus, charging and the chequered flag."""
+    out = []
+    for n, midi in enumerate(notes):
+        duration = seconds * (2.4 if n == len(notes) - 1 else 1)
+        hz = 440 * 2 ** ((midi - 69) / 12)
+        for i in range(int(RATE * duration)):
+            t = i / RATE
+            env = min(t * 230, 1) * (1 - t / duration) ** 1.35
+            w = 2 * math.pi * hz * t
+            out.append(env * (math.sin(w) + .33 * math.sin(1.5 * w) + .2 * math.sin(2 * w)))
+    return normalise(out, .64)
+
+
 EFFECTS = [
     ("contact", lambda: noise_burst(0.16, 22.0, 11, lowpass=2, thump_hz=140.0, thump_gain=0.6)),
     ("crash", lambda: noise_burst(0.38, 9.0, 13, lowpass=3, thump_hz=60.0, thump_gain=0.9)),
@@ -90,6 +100,12 @@ EFFECTS = [
     ("land", lambda: noise_burst(0.14, 26.0, 19, lowpass=8, thump_hz=70.0, thump_gain=1.0)),
     ("beep", lambda: tone(0.09, 880.0)),
     ("go", lambda: tone(0.28, 1318.5)),
+    ("boost", lambda: motor_sweep(1.10, False)),
+    ("pass", lambda: motor_sweep(.48, True)),
+    ("winner", lambda: chime([69, 73, 76, 81, 76, 78, 81, 85], .126)),
+    ("finish", lambda: chime([76, 73, 69, 64, 69], .145)),
+    ("choose", lambda: chime([71, 76], .044)),
+    ("charged", lambda: chime([76, 81, 88], .055)),
 ]
 
 
@@ -100,9 +116,6 @@ def main() -> None:
         ngaudio.write_wav(WAV / f"{name}.wav", make(), RATE)
         samples.append({"name": name, "codec": "adpcm_a", "source": f"wav/{name}.wav",
                         "sample_rate_hz": RATE, "command": EFFECT_BASE + index})
-    ngaudio.write_wav(WAV / "engine.wav", engine_loop(), RATE)
-    samples.append({"name": "engine", "codec": "adpcm_b", "source": "wav/engine.wav",
-                    "sample_rate_hz": RATE, "command": ENGINE_COMMAND})
     manifest = {"format_version": 1, "v_rom_bytes": 524288, "samples": samples,
                 "synth_commands": {"stop_all": 2, "music_stop": 0x20, "music_ensenada": 0x21,
                                    "engine_off": 0x30}}
