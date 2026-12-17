@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Convert the approved BAJANEW artwork into Forge68 asset sources.
 
-Inputs are approved originals under art/, procedural terrain and native glyphs.  Every sheet is pre-quantised to the palette it declares, so the ROM
-compiler performs an exact index lookup and the conversion is reproducible.
+Use --from-sheets to build runtime tables from the checked-in sources.
+The optional full conversion requires the separately held original artwork.
 """
 from __future__ import annotations
 
@@ -222,6 +222,31 @@ def palette_words(colours: list[tuple[int, int, int]]) -> list[int]:
     return words
 
 
+def road_palette(geometry: dict, stage: int, palette: list[str]) -> dict:
+    base = [hex_rgb(c) for c in palette]
+    depth = geometry["depth_mid_m"]
+    if stage == 1:
+        base = [(min(255, round(r*1.10)), round(g*.87), min(255,b+16)) for r,g,b in base]
+    elif stage == 2:
+        night = tour_art.rgb("090b21 0d132f 141a3f 1a2249 232c56 28386a 354477 435682 566898 7485ab 91a5c6 afbede c6d9ee dbe9ff ffffff")[:,:3]
+        beam = np.clip((26-depth)/20, 0, 1)
+        base = (night * (1 - beam*.60) + np.array(base)*beam*.68).clip(0,255).astype(int).tolist()
+    elif stage == 3:
+        base = [(min(255, r+23), min(255, int(g*1.11+19)), min(255,b+20)) for r,g,b in base]
+    phase_a = haze(base, depth) if stage != 2 else base
+    phase_b = shade(phase_a, .94)
+    # Slopes facing away from the light shift toward the colour of
+    # the local sky. Keep a little warmth in the headlight beam.
+    tint = [(29,42,76), (59,19,74), (21,40,105), (118,53,51)][stage]
+    gain = (.20,.23,.16,.19)[stage]
+    shadow = [tuple(round(c*(1-gain)+t*gain) for c,t in zip(rgb,tint)) for rgb in phase_a]
+    return {"band": geometry["band"],
+                     "shadow_a": palette_words(shadow),
+                     "shadow_b": palette_words(shade(shadow,.94)),
+                     "phase_a": palette_words(phase_a),
+                     "phase_b": palette_words(phase_b)}
+
+
 def build_road(sprites: list[dict], stage: int) -> dict:
     strips, report = road_strips.build_sheets(stage)
     prefix = ("", "_valle", "_ojos", "_felipe")[stage]
@@ -232,28 +257,7 @@ def build_road(sprites: list[dict], stage: int) -> dict:
         solid = strip
         name = "road" + prefix + name[4:]
         palette = ["#%02X%02X%02X" % tuple(c) for c in road_strips.SAND]
-        base = [hex_rgb(c) for c in palette]
-        depth = geometry["depth_mid_m"]
-        if stage == 1:
-            base = [(min(255, round(r*1.10)), round(g*.87), min(255,b+16)) for r,g,b in base]
-        elif stage == 2:
-            night = tour_art.rgb("090b21 0d132f 141a3f 1a2249 232c56 28386a 354477 435682 566898 7485ab 91a5c6 afbede c6d9ee dbe9ff ffffff")[:,:3]
-            beam = np.clip((26-depth)/20, 0, 1)
-            base = (night * (1 - beam*.60) + np.array(base)*beam*.68).clip(0,255).astype(int).tolist()
-        elif stage == 3:
-            base = [(min(255, r+23), min(255, int(g*1.11+19)), min(255,b+20)) for r,g,b in base]
-        phase_a = haze(base, depth) if stage != 2 else base
-        phase_b = shade(phase_a, .94)
-        # Slopes facing away from the light shift toward the colour of
-        # the local sky. Keep a little warmth in the headlight beam.
-        tint = [(29,42,76), (59,19,74), (21,40,105), (118,53,51)][stage]
-        gain = (.20,.23,.16,.19)[stage]
-        shadow = [tuple(round(c*(1-gain)+t*gain) for c,t in zip(rgb,tint)) for rgb in phase_a]
-        palettes.append({"band": geometry["band"],
-                         "shadow_a": palette_words(shadow),
-                         "shadow_b": palette_words(shade(shadow,.94)),
-                         "phase_a": palette_words(phase_a),
-                         "phase_b": palette_words(phase_b)})
+        palettes.append(road_palette(geometry, stage, palette))
         sprites.append(emit(name, solid, (geometry["width"], geometry["height"]),
                             (geometry["width"] // 2, 0),
                             ROAD_PALETTE_BASE + geometry["band"], palette,
@@ -375,7 +379,6 @@ def build_backdrop(sprites: list[dict]) -> dict:
 
     # Where the neutral window starts on each strip: the vanishing point sits
     # at the screen centre when the road runs straight.
-    sky_origin = int(round(vp_x)) - SCREEN_W // 2
     strip_w = (width // 16) * 16
     sky_palette = pick_palette(sky.astype(np.int32))
     sprites.append(emit("coast", coast[:, :strip_w], (strip_w, 32), (0, 0), 29,
@@ -384,6 +387,11 @@ def build_backdrop(sprites: list[dict]) -> dict:
     ground_palette = pick_palette(ground.astype(np.int32))
     sprites.append(emit("ground", ground[:, :strip_w].astype(np.int32), (strip_w, GROUND_H), (0, 0), 2,
                         ground_palette))
+    return backdrop_layout(strip_w)
+
+
+def backdrop_layout(strip_w: int) -> dict:
+    sky_origin = int(round(ENV_VX * BACKDROP_SCALE)) - SCREEN_W // 2
     if sky_origin - SKY_PAN < 0 or sky_origin + SCREEN_W + GROUND_PAN > strip_w:
         raise SystemExit("backdrop strip is too narrow for its pan")
     return {"scale": BACKDROP_SCALE, "strip_width": strip_w, "sky_height": SKY_H,
@@ -732,7 +740,31 @@ def build_needle(sprites: list[dict]) -> dict:
     return {"frames": NEEDLE_FRAMES}
 
 
-def build_fix(course_map: dict) -> dict:
+def stamp_routes(course_map: list[dict], tiles: dict) -> None:
+    # Reuse identical tiles across 132 route frames. The 128 KiB fixed
+    # ROM still has room for the full tachometer and all text variants.
+    index = {}
+    for route_map in course_map:
+        route = route_map.pop("pixels")
+        route_map["tiles"] = []
+        for x, y in route_map["points"]:
+            frame = route.copy()
+            frame[y-3:y+4, x-3:x+4] = (*fixfont.MARKERS[6], 255)
+            frame[y-2:y+3, x-2:x+3] = (*fixfont.MARKERS[2], 255)
+            frame[y-1:y+1, x-1:x+1] = (*fixfont.MARKERS[7], 255)
+            codes = []
+            for sy in range(0,32,8):
+                for sx in range(0,64,8):
+                    tile = frame[sy:sy+8,sx:sx+8]
+                    code = index.setdefault(tile.tobytes(), 0x900 + len(index))
+                    if code >= 0xd00:
+                        raise ValueError("route tile overflow")
+                    tiles[code] = tile
+                    codes.append(code)
+            route_map["tiles"].append(codes)
+
+
+def build_fix(course_map: list[dict]) -> dict:
     # Bake the changing HUD directly into S-ROM. No racing sprite slots or
     # per-line columns are spent on the pointer, route or position marker.
     tiles = {}
@@ -764,27 +796,7 @@ def build_fix(course_map: dict) -> dict:
             col = (3 if i<6 else 2 if i<8 else 4) if step>i*2+2 else 9
             frame[cy-1:cy+2,cx-1:cx+2] = (*fixfont.MARKERS[col],255)
         stamp(frame, 0x400 + step * 49)
-    # Reuse identical tiles across 132 route frames. The 128 KiB fixed
-    # ROM still has room for the full tachometer and all text variants.
-    index = {}
-    for route_map in course_map:
-        route = route_map.pop("pixels")
-        route_map["tiles"] = []
-        for x, y in route_map["points"]:
-            frame = route.copy()
-            frame[y-3:y+4, x-3:x+4] = (*fixfont.MARKERS[6], 255)
-            frame[y-2:y+3, x-2:x+3] = (*fixfont.MARKERS[2], 255)
-            frame[y-1:y+1, x-1:x+1] = (*fixfont.MARKERS[7], 255)
-            codes = []
-            for sy in range(0,32,8):
-                for sx in range(0,64,8):
-                    tile = frame[sy:sy+8,sx:sx+8]
-                    code = index.setdefault(tile.tobytes(), 0x900 + len(index))
-                    if code >= 0xd00:
-                        raise ValueError("route tile overflow")
-                    tiles[code] = tile
-                    codes.append(code)
-            route_map["tiles"].append(codes)
+    stamp_routes(course_map, tiles)
     # Native graphic furniture for the results board and menu strips.
     y, x = np.mgrid[:8,:8]
     for code, marker in enumerate([2, 3, 4]):
@@ -877,7 +889,7 @@ def course_points(course) -> list[tuple[float, float]]:
     return points
 
 
-def build_map(sprites: list[dict], course: str) -> dict:
+def build_map(sprites: list[dict] | None, course: str) -> dict:
     """Course minimap: start to finish left to right with bends exaggerated."""
     points = course_points(course)
     if len(points) != 513:
@@ -911,13 +923,13 @@ def build_map(sprites: list[dict], course: str) -> dict:
     canvas[max(0, sy - 1):sy + 2, max(0, sx - 1):sx + 2] = (123, 223, 134, 255)
     canvas[max(0, fy - 1):fy + 2, max(0, fx - 1):fx + 2] = (255, 91, 69, 255)
     palette = pick_palette(canvas) + ["#FFC132", "#FFF0C8"]
-    if course == "ensenada":
+    if sprites is not None and course == "ensenada":
         sprites.append(emit("course_map", canvas, MAP_FRAME, (0, 0), MAP_PALETTE_INDEX, palette))
     dot = np.zeros((16, 16, 4), dtype=np.int32)
     dot[6:10, 6:10] = (255, 193, 50, 255)
     dot[7:9, 7:9] = (255, 240, 200, 255)
     dot[10:11, 6:10] = (18, 20, 31, 255)
-    if course == "ensenada":
+    if sprites is not None and course == "ensenada":
         sprites.append(emit("map_dot", dot, (16, 16), (8, 8), MAP_PALETTE_INDEX, palette))
     # one map point per slice of the course, for the runtime marker
     table = []
@@ -934,7 +946,7 @@ def c_identifier(name: str) -> str:
     return "".join(ch if ch.isalnum() else "_" for ch in name)
 
 
-def emit_c_tables(road: dict, backdrop: dict, scenery: dict, course_map: dict, out_dir: Path) -> None:
+def emit_c_tables(road: list[dict], backdrop: dict, course_map: list[dict], out_dir: Path) -> None:
     """Emit the frame tables the renderer indexes, so art and code cannot drift."""
     bands = road_strips.strip_geometry()
     lines = [
@@ -1026,7 +1038,32 @@ def emit_c_tables(road: dict, backdrop: dict, scenery: dict, course_map: dict, o
         f"#define BAJANEW_STRIP_SLOTS {road_slots}\n#endif\n", encoding="utf-8")
 
 
+def tables_from_sheets() -> None:
+    """Rebuild the matching palette, minimap and layout tables without raw art."""
+    manifest = json.loads((ASSETS / "manifest.json").read_text())
+    sheets = {entry["name"]: entry for entry in manifest["sprites"]}
+    road = []
+    for stage, prefix in enumerate(("", "_valle", "_ojos", "_felipe")):
+        palettes = []
+        for band in road_strips.strip_geometry():
+            name = f"road{prefix}{band['band']:02d}"
+            sheet = sheets[name]
+            if (sheet["frame_width"], sheet["frame_height"]) != (band["width"], band["height"]):
+                raise ValueError(f"{name} no longer matches the road geometry")
+            palettes.append(road_palette(band, stage, sheet["palette_colors"]))
+        road.append({"palettes": palettes})
+    backdrop = backdrop_layout(sheets["sky"]["frame_width"])
+    maps = [build_map(None, name) for name in ("ensenada", "guadalupe", "ojos", "felipe")]
+    stamp_routes(maps, {})
+    generated = ROOT / "build/assets/generated"
+    generated.mkdir(parents=True, exist_ok=True)
+    emit_c_tables(road, backdrop, maps, generated)
+
+
 def main() -> None:
+    if sys.argv[1:] == ["--from-sheets"]:
+        tables_from_sheets()
+        return
     sprites: list[dict] = []
     road = [build_road(sprites, i) for i in range(4)]
     backdrop = build_backdrop(sprites)
@@ -1062,7 +1099,7 @@ def main() -> None:
     write_json(ASSETS / "manifest.json", manifest)
     generated = ROOT / "build/assets/generated"
     generated.mkdir(parents=True, exist_ok=True)
-    emit_c_tables(road, backdrop, scenery, course_map, generated)
+    emit_c_tables(road, backdrop, course_map, generated)
     write_json(ROOT / "build/assets/CONVERSION.json", {
         "road": road, "backdrop": backdrop, "splash": splash, "drivers": drivers,
         "player": player, "rivals": rivals,

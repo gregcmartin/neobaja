@@ -66,9 +66,11 @@ assets: $(GEN)/.compiled
 $(GEN)/assets.c $(GEN)/bajanew_assets.c $(GEN)/road_maps.inc $(GEN)/assets.h $(GEN)/bajanew_assets_config.h: $(GEN)/.compiled
 	@test -f $@
 
-$(GEN)/.compiled: $(addprefix $(ROOT)/tools/,build_assets.py compile_cartridge.py road_strips.py tour_art.py race_detail.py bajaart.py grok_props.py fixfont.py) $(ROOT)/src/sim.c $(ROOT)/include/baja/sim.h $(FORGE68)/tools/ngasset.py $(wildcard $(ROOT)/art/raw/grok/* $(ROOT)/art/raw/openai/*/*) $(ROOT)/art/raw/user/devsplashlogo.jpg
+# The checked-in sheets are sufficient for a fresh cartridge build.
+# Original art can be converted separately with tools/build_assets.py.
+$(GEN)/.compiled: $(addprefix $(ROOT)/tools/,build_assets.py compile_cartridge.py road_strips.py tour_art.py bajaart.py fixfont.py) $(ROOT)/src/sim.c $(ROOT)/include/baja/sim.h $(FORGE68)/tools/ngasset.py $(ROOT)/assets/manifest.json $(wildcard $(ROOT)/assets/source/*.png)
 	@mkdir -p $(GEN)
-	$(PYTHON) $(ROOT)/tools/build_assets.py
+	$(PYTHON) $(ROOT)/tools/build_assets.py --from-sheets
 	@$(PYTHON) $(ROOT)/tools/compile_cartridge.py > $(GEN)/asset_compile.json
 	@touch $@
 

@@ -105,8 +105,9 @@ make goneo-tour
   interactive launcher never runs that input script.
 - `make goneo-bundle` packages the Mac launcher and ROM. The optional
   [MAME setup](mame/HOW-TO-PLAY.txt) is available through `make play-mame`.
-- Check the download with `shasum -a 256 -c roms/SHA256SUMS` and the
-  [art inputs](art/ART_PROVENANCE.md) with `shasum -a 256 -c art/TOUR.sha256`.
+- Check the download with `shasum -a 256 -c roms/SHA256SUMS`.
+- Cartridge builds use the [prepared sprite sheets](assets/source/) and
+  [manifest](assets/manifest.json). The raw artwork is kept separately.
 
 This is a playable development build for emulators. Human playtesting
 remains the release gate. The [Forge68 MIT notice](roms/Forge68-LICENSE.txt)
