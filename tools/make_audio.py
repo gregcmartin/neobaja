@@ -1,128 +1,200 @@
-#!/usr/bin/env python3
-"""Synthesise BAJANEW's sample content and compile it into the V-ROM.
+"""Render the original score and effects into two YM2610 V chips."""
 
-Every sample is generated deterministically here - contact
-and crash noise, the landing thump, the countdown beeps - then encoded by the
-SDK's ADPCM compiler.  Nothing is recorded from a third party.
-"""
 from __future__ import annotations
 
+import hashlib
 import json
-import math
-import random
+import struct
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+import ngsong
+import numpy as np
+import race_sfx
+from scipy.io import wavfile
+from voices import HZ
+
+ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "sdk/forge68/tools"))
-import ngaudio  # noqa: E402
+from ngaudio import ADPCM_A_ADJUST, ADPCM_A_STEPS
 
-RATE = 18518
 OUT = ROOT / "build/audio"
-WAV = OUT / "wav"
-
-# Command numbers shared with the driver and the game.
-EFFECT_BASE = 0x10
-
-
-def normalise(pcm: list[float], peak: float) -> list[int]:
-    top = max(1e-6, max(abs(v) for v in pcm))
-    return [int(round(v / top * peak * 32767)) for v in pcm]
+GEN = OUT / "gen"
+PAGE = 256
+BANK_PAGES = 4096
+CHIP = 2 * BANK_PAGES * PAGE
 
 
-def noise_burst(seconds: float, decay: float, seed: int, lowpass: int = 1,
-                thump_hz: float = 0.0, thump_gain: float = 0.0) -> list[int]:
-    rng = random.Random(seed)
-    count = int(RATE * seconds)
-    raw = [rng.random() * 2 - 1 for _ in range(count)]
-    if lowpass > 1:
-        acc = 0.0
-        smooth = []
-        for v in raw:
-            acc += (v - acc) / lowpass
-            smooth.append(acc)
-        raw = smooth
-    out = []
-    for i, v in enumerate(raw):
-        t = i / RATE
-        env = math.exp(-t * decay)
-        sample = v * env
-        if thump_gain > 0.0:
-            sample += thump_gain * math.exp(-t * decay * 1.5) * math.sin(2 * math.pi * thump_hz * t)
-        out.append(sample)
-    return normalise(out, 0.9)
+def compress(raw):
+    """Quantize against reconstructed 12-bit samples. Round the whole
+    delta at once to match the chip, and never let its accumulator wrap."""
+    # Each table entry stores a signed sample delta and the next step.
+    levels = []
+    for i, step in enumerate(ADPCM_A_STEPS):
+        levels.append(
+            [(min(48, max(0, i + ADPCM_A_ADJUST[k])), (2 * k + 1) * step // 8) for k in range(8)]
+        )
+    src = np.rint(raw * 2047).astype(np.int16)
+    src = np.pad(src, (0, (-len(src)) % 512))
+    pcm = src.tolist()
+    nyb = bytearray(len(pcm))
+    step = predictor = 0
+    for i, target in enumerate(pcm):
+        diff = target - predictor
+        k = min(7, abs(diff) * 4 // ADPCM_A_STEPS[step])
+        options = levels[step]
+        step, delta = options[k]
+        if diff < 0:
+            delta = -delta
+            k += 8
+        if not -2048 <= predictor + delta <= 2047:
+            raise ValueError("ADPCM predictor overflow")
+        predictor += delta
+        pcm[i] = predictor
+        nyb[i] = k
+    n = np.frombuffer(nyb, dtype=np.uint8)
+    encoded = ((n[::2] << 4) | n[1::2]).tobytes()
+    reconstructed = np.asarray(pcm, dtype=float)
+    snr = 10 * np.log10(
+        np.mean(src.astype(float) ** 2) / max(1.0e-6, np.mean((src - reconstructed) ** 2))
+    )
+    return encoded, round(float(snr), 2)
 
 
-def tone(seconds: float, hz: float, attack: float = 0.004, release: float = 0.03) -> list[int]:
-    count = int(RATE * seconds)
-    out = []
-    for i in range(count):
-        t = i / RATE
-        env = min(1.0, t / attack) * min(1.0, (seconds - t) / release)
-        out.append(env * (0.8 * math.sin(2 * math.pi * hz * t) + 0.2 * math.sin(2 * math.pi * hz * 2 * t)))
-    return normalise(out, 0.8)
+def emit_bytes(buf):
+    return [
+        "        .db " + ", ".join(f"0x{x:02x}" for x in buf[i : i + 12])
+        for i in range(0, len(buf), 12)
+    ]
 
 
-def motor_sweep(seconds: float, overtaking: bool) -> list[int]:
-    """Pitch bend from an adjacent exhaust, or a rising intake under boost."""
-    rng = random.Random(82)
-    signal = []
-    phase = hiss = 0.0
-    for i in range(int(seconds * RATE)):
-        u = i / (seconds * RATE)
-        hz = 108 + 140 / (1 + math.exp(18 * (u - .48))) if overtaking else 88 + 210 * u
-        phase += 2 * math.pi * hz / RATE
-        hiss += (rng.uniform(-1, 1) - hiss) * (.23 + .16 * u)
-        env = math.sin(math.pi * u) ** (3 if overtaking else .75)
-        motor = math.sin(phase) + .44 * math.sin(phase * 2) + .19 * math.sin(phase * 5)
-        signal.append(env * (motor + (1.4 if overtaking else 3.0) * hiss))
-    return normalise(signal, .80)
+def build():
+    GEN.mkdir(parents=True, exist_ok=True)
+    wav = OUT / "score"
+    wav.mkdir(exist_ok=True)
+    clips = {}
+    records = {}
 
+    def store(name, x):
+        data, snr = compress(x)
+        clips[name] = data
+        records[name] = {
+            "name": name,
+            "size": len(data),
+            "pages": len(data) // PAGE,
+            "snr_db": snr,
+            "encoded_sha256": hashlib.sha256(data).hexdigest(),
+        }
 
-def chime(notes: list[int], seconds: float) -> list[int]:
-    """Short two-voice arpeggios for menus, charging and the chequered flag."""
-    out = []
-    for n, midi in enumerate(notes):
-        duration = seconds * (2.4 if n == len(notes) - 1 else 1)
-        hz = 440 * 2 ** ((midi - 69) / 12)
-        for i in range(int(RATE * duration)):
-            t = i / RATE
-            env = min(t * 230, 1) * (1 - t / duration) ** 1.35
-            w = 2 * math.pi * hz * t
-            out.append(env * (math.sin(w) + .33 * math.sin(1.5 * w) + .2 * math.sin(2 * w)))
-    return normalise(out, .64)
+    songs = []
+    for i, (name, bpm, bars) in enumerate(ngsong.SONGS):
+        pcm = ngsong.render(i)
+        assert pcm.shape[1] == 2 and len(pcm) % 512 == 0
+        wavfile.write(wav / f"{i + 1:02} {name}.wav", round(HZ), np.rint(pcm * 32767).astype("<i2"))
+        for j, side in enumerate("LR"):
+            store(name + " " + side, pcm[:, j])
+        songs.append(
+            {
+                "name": name,
+                "command": i + 0x21,
+                "bpm": bpm,
+                "bars": bars,
+                "pages": len(pcm) // 512,
+                "length": round(len(pcm) / HZ, 3),
+                "loop": i not in (4, 6),
+                "correlation": round(float(np.corrcoef(pcm.T)[0, 1]), 3),
+            }
+        )
+    for name, ch, level, pan in race_sfx.CUES:
+        store(name, race_sfx.render(name))
+        records[name].update(channel=ch, level=level, pan=pan)
 
+    for band in range(16):
+        store(f"motor_{band}", race_sfx.exhaust(band))
 
-EFFECTS = [
-    ("contact", lambda: noise_burst(0.16, 22.0, 11, lowpass=2, thump_hz=140.0, thump_gain=0.6)),
-    ("crash", lambda: noise_burst(0.38, 9.0, 13, lowpass=3, thump_hz=60.0, thump_gain=0.9)),
-    ("skid", lambda: noise_burst(0.32, 8.0, 17, lowpass=6)),
-    ("land", lambda: noise_burst(0.14, 26.0, 19, lowpass=8, thump_hz=70.0, thump_gain=1.0)),
-    ("beep", lambda: tone(0.09, 880.0)),
-    ("go", lambda: tone(0.28, 1318.5)),
-    ("boost", lambda: motor_sweep(1.10, False)),
-    ("pass", lambda: motor_sweep(.48, True)),
-    ("winner", lambda: chime([69, 73, 76, 81, 76, 78, 81, 85], .126)),
-    ("finish", lambda: chime([76, 73, 69, 64, 69], .145)),
-    ("choose", lambda: chime([71, 76], .044)),
-    ("charged", lambda: chime([76, 81, 88], .055)),
-]
+    # ADPCM-A cannot carry into the next 1 MiB address window. Music
+    # halves need equal duration but can live in different windows.
+    free = [BANK_PAGES] * 4
+    image = bytearray(CHIP * 2)
+    for name, data in sorted(clips.items(), key=lambda item: -len(item[1])):
+        n = len(data) // PAGE
+        bank = max(range(4), key=free.__getitem__)
+        if free[bank] < n:
+            raise ValueError(f"Cannot fit {name} ({n} pages). Remaining {free}")
+        page = (bank + 1) * BANK_PAGES - free[bank]
+        free[bank] -= n
+        image[page * PAGE : page * PAGE + len(data)] = data
+        records[name].update(start_page=page, end_page=page + n - 1)
 
+    def addresses(name):
+        info = records[name]
+        return struct.pack("<HH", info["start_page"], info["end_page"])
 
-def main() -> None:
-    WAV.mkdir(parents=True, exist_ok=True)
-    samples = []
-    for index, (name, make) in enumerate(EFFECTS):
-        ngaudio.write_wav(WAV / f"{name}.wav", make(), RATE)
-        samples.append({"name": name, "codec": "adpcm_a", "source": f"wav/{name}.wav",
-                        "sample_rate_hz": RATE, "command": EFFECT_BASE + index})
-    manifest = {"format_version": 1, "v_rom_bytes": 524288, "samples": samples,
-                "synth_commands": {"stop_all": 2, "music_stop": 0x20, "music_ensenada": 0x21,
-                                   "engine_off": 0x30}}
-    (OUT / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    report = ngaudio.compile_manifest(OUT / "manifest.json", OUT / "gen")
-    print(f"AUDIO PASS: {len(report['samples'])} samples, {report['bytes_used']} V-ROM bytes")
+    # Stereo tracks: two pairs of inclusive start/end pages, repeat
+    # interval and padding to a 16-byte record. Key both sides together.
+    asm = ["; Generated from the V-ROM allocations.", "tracks:"]
+    for song in songs:
+        name = song["name"]
+        ticks = song["pages"] * 3 if song["loop"] else 0
+        asm += emit_bytes(
+            addresses(name + " L") + addresses(name + " R") + struct.pack("<H", ticks) + bytes(6)
+        )
+    asm += ["effect_table:"]
+    for name, ch, level, pan in race_sfx.CUES:
+        asm += emit_bytes(bytes((1 << ch, level | (pan << 6))) + addresses(name))
+    asm += ["exhaust_table:"]
+    for band in range(16):
+        asm += emit_bytes(addresses(f"motor_{band}"))
+    asm += ["EXHAUST_TICKS = " + str(race_sfx.EXHAUST_PAGES * 3)]
+    # Two frequency pairs per step. Exhaust and intake have independent
+    # ratios, so the sound changes colour as the engine climbs.
+    asm += ["engine_pitch_table:"]
+    for step in range(64):
+        f = race_sfx.motor_hz(step)
+        for ratio in (1, 1.508):
+            block = 2 if ratio == 1 else 3
+            fn = round(f * ratio * 144 * (1 << 20) / 8000000 / (1 << (block - 1)))
+            asm += emit_bytes(bytes([(block << 3) | (fn >> 8), fn & 255]))
+    # Bank B, channels 1 and 2. Operator order on the bus is 1,3,2,4.
+    patches = [
+        ([0x01, 0x13, 0x02, 0x24], [0x14, 0x1C, 0x09, 0x15], 0x2C),
+        ([0x02, 0x14, 0x01, 0x23], [0x1A, 0x24, 0x14, 0x20], 0x24),
+    ]
+    # Use instant attack. The driver controls the envelope with total level.
+    patch = []
+    for offset, (mul, tl, algo) in enumerate(patches, 1):
+        for base, vals in [
+            (0x30, mul),
+            (0x40, tl),
+            (0x50, [0x1F] * 4),
+            (0x60, [0] * 4),
+            (0x70, [0] * 4),
+            (0x80, [0x0F] * 4),
+            (0x90, [0] * 4),
+        ]:
+            for j, v in enumerate(vals):
+                patch += [base + offset + j * 4, v]
+        patch += [0xB0 + offset, algo, 0xB4 + offset, 0xC0]
+    asm += ["motor_patch:"] + emit_bytes(bytes(patch + [0]))
+    (OUT / "songdata.s").write_text("\n".join(asm) + "\n")
+    (GEN / "v1.bin").write_bytes(image[:CHIP])
+    (GEN / "v2.bin").write_bytes(image[CHIP:])
+    used = sum(map(len, clips.values()))
+    result = {
+        "passed": True,
+        "bytes_used": used,
+        "rate": HZ,
+        "free_pages": free,
+        "exhaust_bands": 16,
+        "songs": songs,
+        "effects": [c[0] for c in race_sfx.CUES],
+        "samples": list(records.values()),
+    }
+    (GEN / "audio_report.json").write_text(json.dumps(result, indent=2) + "\n")
+    print(
+        f"Audio: {len(songs)} stereo cues, {len(race_sfx.CUES)} effects, {used:,}/{len(image):,} bytes"
+    )
 
 
 if __name__ == "__main__":
-    main()
+    build()

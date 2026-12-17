@@ -46,7 +46,8 @@ automatic resume and prefers a local build when one exists.
 | C | **C** | Tap with the gas held when the charge meter turns gold. |
 
 The Mac launcher also binds **A** and **B** to their matching buttons.
-While paused, **B** retries and **Up** returns to setup. At results, **B**
+While paused, **Left/Right** changes the music level, **B** retries and
+**Up** returns to setup. At results, **B**
 returns to setup. Confirming a course there starts a fresh run.
 
 ## The four stages
@@ -56,10 +57,38 @@ returns to setup. Confirming a course there starts a fresh run.
 | ![Boosting past a rival above Ensenada Bay](docs/ensenada.png) | ![Sliding through a vineyard bend at sunset](docs/valle-de-guadalupe.png) |
 | Draft along the cliffs and look for a clear exit before boosting. | Slide through the switchbacks for double charge. |
 | **03 · Ojos Negros** | **04 · San Felipe** |
-| ![Approaching a moonlit crest in Ojos Negros](docs/ojos-negros.png) | ![Chasing two buggies through the desert](docs/san-felipe.png) |
+| ![Airborne over a moonlit crest in Ojos Negros](docs/ojos-negros.png) | ![Boosting past the crowd in San Felipe](docs/san-felipe.png) |
 | Aim before the crest. Land on the road for extra charge. | Drafting earns double charge. Save a full meter for the open washes. |
 
-All five screenshots were captured in goneo at the game's native 320 × 224 resolution.
+Follow the boats and lighthouse along Ensenada’s waterfront, then race
+through the vineyards of Valle de Guadalupe at sunset. A helicopter sweeps
+the mountains above Ojos Negros and hawks circle the desert camps. At night,
+look for the reflective markers along the edge of the road.
+
+| Choose a driver | Finish the tour |
+| :---: | :---: |
+| ![Cruz highlighted at driver select](docs/select.png) | ![Four wins on the final results board](docs/results.png) |
+| Max drives the blue #8. Cruz drives the turquoise #6. | Compare your stage times and positions after San Felipe. |
+
+These screenshots were captured in goneo at the game's native 320 × 224 resolution.
+
+## Soundtrack
+
+Ensenada opens with the surf guitar of **Breakwater**. Brass, nylon strings
+and hand percussion take over in **Vino Tinto** for Valle de Guadalupe.
+**Black Glass** drops into a half-time synth break under the moon at Ojos
+Negros. **Flat Out** closes the tour at 176 BPM in San Felipe.
+
+The [announcer](assets/voice/) calls “Max!” or “Cruz!” (pronounced “Cruise”)
+when you highlight a driver and “Let’s go!” at the green light. At the flag,
+you hear your finishing place from first through fourth.
+
+Pause with **1** and tap **Left** or **Right** to select **Off**, **Low**,
+**Mid** or **High**. The game starts on Mid and keeps your setting for the
+session. Off lets you hear the engine and race effects on their own.
+The two FM voices track revs through each shift. A dedicated sample channel
+adds exhaust pulses and road noise. Listen for a passing buggy on the
+side where it slips behind you.
 
 ## Finding time
 
@@ -81,7 +110,7 @@ All five screenshots were captured in goneo at the game's native 320 × 224 reso
 
 Building the cartridge requires access to the pinned **private Forge68 SDK**
 in [sdk/forge68](.gitmodules). Use a host C compiler, Clang, Make, Python 3
-with NumPy and Pillow, the `m68k-elf` and `m68k-neogeo-elf` toolchains, and
+with NumPy, SciPy and Pillow, the `m68k-elf` and `m68k-neogeo-elf` toolchains, and
 SDCC's Z80 tools. For a host-only simulation test, run `make test` without
 the SDK.
 
@@ -95,19 +124,32 @@ make goneo-tour
 - `make native-rom` writes `build/native/roms/neodrift.zip`. The game uses
   two fixed simulation steps per rendered frame, 19 perspective road bands,
   32 travel phases per band and a separate YM2610 soundtrack for each course.
-  A continuous FM engine voice follows revs and gear changes.
+  The build synthesizes nine original stereo cues, 16 exhaust samples and
+  25 effects plus seven spoken lines. Find the music masters in
+  `build/audio/score/` and the sample layout in `build/audio/gen/audio_report.json` after an audio build.
 - `make native-verify` checks the packed courses, cartridge regions, renderer
-  equivalence and sprite limits across 64 stress races.
+  equivalence, sample addresses and hashes, and sprite limits across 64 stress races.
 - `make goneo-tour` uses Go, the goneo source tree at `GONEO_DIR` (default
   `~/Desktop/goneogeo`) and the launcher's BIOS selection. A temporary Go
-  overlay drives the input ports, checks engine pitch and audio levels,
+  overlay drives the input ports, checks engine pitch, stereo loops and clipping,
   and saves timings and screenshots to `build/goneo/evidence/`. The
   interactive launcher never runs that input script.
+- `BAJA_CRUZ=1 make goneo-tour` plays all four legs with Cruz.
+  `BAJA_PLACE=3 make goneo-tour` brakes on the final straight of Ensenada
+  to check the third-place voice and medal. Set the number to 1, 2, 3 or 4.
+  The test compares the YM2610 sample addresses with the audio build report.
+- `BAJA_MIX_CHECK=1 make goneo-tour` tests pausing, driving with the music
+  muted, hitting a rival and roadside objects, and restoring the music.
+  Use `BAJA_CAPTURE=audio` to save the emulator output as stereo signed
+  16-bit little-endian PCM at 55,555 Hz.
 - `make goneo-bundle` packages the Mac launcher and ROM. The optional
   [MAME setup](mame/HOW-TO-PLAY.txt) is available through `make play-mame`.
 - Check the download with `shasum -a 256 -c roms/SHA256SUMS`.
 - Cartridge builds use the [prepared sprite sheets](assets/source/) and
-  [manifest](assets/manifest.json). The raw artwork is kept separately.
+  [manifest](assets/manifest.json). The [sprite compiler](tools/tour_polish.py)
+  assembles the stage panoramas, both cars, the instruments and the animated
+  podium in `build/assets/polished/`. The source sheets stay unchanged.
+  The raw artwork is kept separately.
 
 This is a playable development build for emulators. Human playtesting
 remains the release gate. The [Forge68 MIT notice](roms/Forge68-LICENSE.txt)

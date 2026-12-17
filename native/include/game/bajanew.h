@@ -60,10 +60,15 @@ typedef struct BajanewGame {
     /* A contact or crash call-out stays up long enough to be read. */
     uint8_t message_kind;
     uint8_t message_timer;
+    uint8_t impact_left, impact_time;
     /* Sound: what the driver was last told, and effects waiting to be sent. */
     uint8_t audio_engine_step;
-    uint8_t audio_music;
-    uint16_t audio_pending;
+    uint8_t audio_load;
+    uint8_t audio_paused;
+    uint8_t music_mix, audio_mix;
+    uint8_t last_gear, last_brake, last_surface, last_air, last_draft, last_split;
+    uint8_t road_delay, shift_delay, draft_delay;
+    uint32_t audio_pending;
     uint8_t audio_phase;
     uint32_t frame;
     int16_t sky_pan;
@@ -94,7 +99,7 @@ typedef struct BajanewGame {
 void bajanew_game_init(BajanewGame *game);
 void bajanew_game_tick(BajanewGame *game, NgPad pad);
 /* The next byte for the sound driver, or zero.  Called once per frame after
- * the tick; effects first, then music changes, then engine pitch. */
+ * the tick. Scene changes precede effects, engine load and pitch. */
 uint8_t bajanew_game_audio(BajanewGame *game);
 void bajanew_game_set_autoplay(BajanewGame *game, uint8_t enabled);
 

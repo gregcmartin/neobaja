@@ -1,5 +1,6 @@
 /* Exercise the real submission path at both road edges, across the full
  * steering range, under braking, and in packs. No input here reaches a ROM. */
+#include <assert.h>
 #include <stdio.h>
 #include "game/bajanew.h"
 #include "ng/host_platform.h"
@@ -29,11 +30,95 @@ static uint16_t controls(const BajaSim *sim, unsigned mode, unsigned frame)
     return pad;
 }
 
+static void sound_commands(void)
+{
+    static BajanewGame g;
+    BajaSim *s = &g.sim;
+    bajanew_game_init(&g);
+    assert(bajanew_game_audio(&g) == 0x25);
+    s->phase = BAJA_PHASE_TITLE;
+    assert(bajanew_game_audio(&g) == 0x26);
+    assert(bajanew_game_audio(&g) == 0);
+    s->phase = BAJA_PHASE_SELECT;
+    assert(s->driver == BAJA_DRIVER_MAX && bajanew_game_audio(&g) == 0x1c);
+    assert(bajanew_game_audio(&g) == 0); /* no idle repeat */
+    s->driver = BAJA_DRIVER_CRUZ;
+    assert(bajanew_game_audio(&g) == 0x1a);
+    assert(bajanew_game_audio(&g) == 0);
+    s->driver = BAJA_DRIVER_MAX;
+    assert(bajanew_game_audio(&g) == 0x1c);
+    s->phase = BAJA_PHASE_COUNTDOWN;
+    assert(bajanew_game_audio(&g) == 0x27);
+    assert(bajanew_game_audio(&g) == 0x14);
+    assert(bajanew_game_audio(&g) == 0x2c);
+    assert(bajanew_game_audio(&g) == 0x34); /* idle */
+    s->phase = BAJA_PHASE_RACING;
+    s->perfect_start = 1;
+    assert(bajanew_game_audio(&g) == 0x21);
+    assert(bajanew_game_audio(&g) == 0x15);
+    assert(bajanew_game_audio(&g) == 0x75);
+    s->collision_event = s->pass_event = 1;
+    s->rivals[0].active = 1;
+    s->rivals[0].e = -BAJA_FP_ONE;
+    s->rivals[0].s = s->player_s;
+    assert(bajanew_game_audio(&g) == 0x10);
+    s->collision_event = s->pass_event = 0;
+    assert(bajanew_game_audio(&g) == 0x70); /* pass survives impact */
+    s->hazard_event = BAJA_HAZARD_SOLID;
+    assert(bajanew_game_audio(&g) == 0x11);
+    s->hazard_event = 0;
+    s->boost_timer = 90;
+    assert(bajanew_game_audio(&g) == 0x16);
+    assert(bajanew_game_audio(&g) == 0x2e);
+    s->air_timer = 30;
+    assert(bajanew_game_audio(&g) == 0x72);
+    assert(bajanew_game_audio(&g) == 0x2f);
+    s->air_timer = 0;
+    s->landing_event = 1;
+    assert(bajanew_game_audio(&g) == 0x13);
+    s->landing_event = 0;
+    s->paused = 1;
+    assert(bajanew_game_audio(&g) == 0x2a);
+    assert(bajanew_game_audio(&g) == 0x76);
+    assert(bajanew_game_audio(&g) == 0);
+    g.music_mix = 0;
+    assert(bajanew_game_audio(&g) == 0x0c);
+    s->paused = 0;
+    assert(bajanew_game_audio(&g) == 0x2b);
+    assert(bajanew_game_audio(&g) == 0x77);
+    assert(bajanew_game_audio(&g) == 0x2e);
+    assert(bajanew_game_audio(&g) == 0x34);
+    s->phase = BAJA_PHASE_FINISHED;
+    s->position = 3;
+    assert(bajanew_game_audio(&g) == 0x29);
+    assert(bajanew_game_audio(&g) == 0x7c);
+    for (unsigned place = 2; place <= 4; place += 2) {
+        s->phase = BAJA_PHASE_RACING;
+        assert(bajanew_game_audio(&g) == 0x21);
+        s->phase = BAJA_PHASE_FINISHED;
+        s->position = place;
+        assert(bajanew_game_audio(&g) == 0x29);
+        assert(bajanew_game_audio(&g) == (place == 2 ? 0x19 : 0x7d));
+    }
+    s->phase = BAJA_PHASE_COUNTDOWN;
+    assert(bajanew_game_audio(&g) == 0x27);
+    s->stage = BAJA_SAN_FELIPE;
+    s->phase = BAJA_PHASE_RACING;
+    assert(bajanew_game_audio(&g) == 0x24);
+    s->position = 1;
+    s->phase = BAJA_PHASE_FINISHED;
+    assert(bajanew_game_audio(&g) == 0x28);
+    assert(bajanew_game_audio(&g) == 0x18);
+    assert(bajanew_game_audio(&g) == 0);
+    puts("PASS: scene, engine, collision, pass, boost, pause and retry commands");
+}
+
 int main(void)
 {
     static BajanewGame game;
     unsigned peak = 0, slots = 0, frames = 0;
     ng_platform_early_init();
+    sound_commands();
     bajanew_game_init(&game);
     for (uint8_t leg = 0; leg < BAJA_STAGE_COUNT; ++leg) {
         baja_sim_set_stage(&game.sim, leg);

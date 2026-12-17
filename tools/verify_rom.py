@@ -8,6 +8,7 @@ instead from a real run of the game's own renderer.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import subprocess
@@ -23,6 +24,46 @@ FAILURES: list[str] = []
 def require(condition: bool, message: str) -> None:
     if not condition:
         FAILURES.append(message)
+
+
+def check_samples(rom: Path, audio: dict) -> None:
+    """Validate the actual V-ROM bytes, including both halves of every loop."""
+    with zipfile.ZipFile(rom) as archive:
+        data = archive.read("213-v1.v1") + archive.read("213-v2.v2")
+    occupied = set()
+    by_name = {}
+    for sample in audio["samples"]:
+        name = sample["name"]
+        first, last = sample["start_page"], sample["end_page"]
+        require(first >= 0 and first <= last < len(data) // 256, f"invalid range for {name}")
+        require(first // 4096 == last // 4096, f"{name} crosses a 1 MiB window")
+        pages = range(first, last + 1)
+        require(occupied.isdisjoint(pages), f"overlap at {name}")
+        occupied.update(pages)
+        blob = data[first * 256:(last + 1) * 256]
+        require(len(blob) == sample["size"] == sample["pages"] * 256, f"wrong length for {name}")
+        require(hashlib.sha256(blob).hexdigest() == sample["encoded_sha256"], f"bad audio data for {name}")
+        by_name[name] = sample
+    require(len(occupied) * 256 == audio["bytes_used"], "sample byte count mismatch")
+    require(len(audio["songs"]) == 9, "missing theme")
+    for i, song in enumerate(audio["songs"]):
+        name = song["name"]
+        left, right = (by_name[name + side] for side in (" L", " R"))
+        require(song["command"] == 0x21 + i, f"{name} is in the wrong command slot")
+        require(left["pages"] == song["pages"] == right["pages"], f"{name} has unequal sides")
+        require(left["encoded_sha256"] != right["encoded_sha256"], f"{name} collapsed to mono")
+    require(len(audio["effects"]) == 32, "incomplete effect table")
+    for index, name in ((5, "lets_go"), (10, "cruz"), (12, "max")):
+        require(audio["effects"][index] == name and by_name[name]["channel"] == 2,
+                f"incorrect announcer mapping for {name}")
+    for index, name in ((8, "first"), (9, "second"), (28, "third"), (29, "fourth")):
+        require(audio["effects"][index] == name and by_name[name]["channel"] == 5,
+                f"wrong finish announcement for {name}")
+    for name in audio["effects"]:
+        require(by_name[name]["channel"] in {2, 3, 5}, f"{name} would cut off music or exhaust")
+    require(audio["exhaust_bands"] == 16 and
+            len({by_name[f"motor_{band}"]["pages"] for band in range(16)}) == 1,
+            "exhaust samples need a common loop period")
 
 
 def main() -> None:
@@ -58,8 +99,24 @@ def main() -> None:
                 f"{asset['name']} exceeds fifteen opaque colours")
         palettes.setdefault(asset["palette"], asset["name"])
     require(len(palettes) >= 10, "the scene collapsed onto too few palettes")
-    require(any(a["name"] == "player" and a["frames"] == 60 for a in assets["assets"]),
-            "the player is missing its steering, tread, brake or overdrive frames")
+    by_name = {item["name"]: item for item in assets["assets"]}
+    # Frame counts and strip dimensions are indexed directly by game.c.
+    # Check the final compiler report, including generated animation sheets.
+    for name, count in {
+        "player": 60, "cruz_buggy": 60, "driver_max": 5, "driver_cruz": 5,
+        "spray": 8, "plume": 3, "impact": 8, "shadow": 9,
+        "logo": 23, "panel": 4, "medal": 32, "cup": 32,
+        "helicopter": 4, "hawks": 8, "searchlight": 8,
+        "flag": 4, "beacon": 4, "crowd_big": 4,
+    }.items():
+        require(by_name.get(name, {}).get("frames") == count,
+                f"unexpected animation length for {name}")
+    for prefix in ("", "valle_", "ojos_", "felipe_"):
+        for layer, width, height in (("sky", 736, 48), ("coast", 1344, 32), ("ground", 736, 144)):
+            name = prefix + layer
+            info = by_name.get(name, {})
+            require((info.get("width_pixels"), info.get("height_pixels")) == (width, height),
+                    f"unexpected strip dimensions in {name}")
     roads = [a for a in assets["assets"] if a["name"].startswith("road")]
     road_bands = len(roads)
     require(road_bands == 4 * 19 and all(a["frames"] == 32 for a in roads),
@@ -74,6 +131,8 @@ def main() -> None:
 
     audio = json.loads(args.audio_report.read_text(encoding="utf-8"))
     require(audio["passed"], "audio content report failed")
+    if rom.is_file() and not FAILURES:
+        check_samples(rom, audio)
 
     render = json.loads(args.render_report.read_text(encoding="utf-8"))
     require(render["dropped_columns"] == 0, "the renderer dropped sprite columns")

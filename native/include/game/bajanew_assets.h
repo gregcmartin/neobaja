@@ -10,6 +10,8 @@
 #define BAJANEW_RIVAL_LODS 4
 
 void bajanew_set_moonlight(uint8_t enabled);
+void bajanew_dust_palette(uint8_t stage);
+void bajanew_glint(uint8_t stage, uint8_t phase);
 
 /* A sprite plus the world width its frame spans, so one projection sizes
  * every object in the scene from the same metres-per-pixel scale. */

@@ -1,434 +1,465 @@
-#!/usr/bin/env python3
-"""Compile BAJANEW's driver data: note tables, instruments, effects, the
-engine pitch table and the songs, as an assembly include for driver.s.
+"""Original stereo score. Events use sixteenth-note positions within a bar."""
 
-The sequencer runs on the YM2610's Timer B.  Songs are written here as bar
-strings, one token per eighth or sixteenth, and compiled to the driver's event
-bytes.  Everything is original.
-"""
 from __future__ import annotations
 
-import json
-import sys
-from pathlib import Path
+import math
 
-ROOT = Path(__file__).resolve().parent.parent
-OUT = ROOT / "build/audio"
+import numpy as np
+from scipy.signal import oaconvolve
+from voices import HZ, drum, filt, gate, master, noise, saw, sine, sweep, voice
 
-YM_CLOCK = 8_000_000.0
-SSG_CLOCK = YM_CLOCK / 4.0
-# Timer B period: (256 - TB) * 2304 / 8 MHz seconds, measured in MAME.  203
-# gives 65.5 Hz, and seven ticks per sixteenth is 140 BPM.
-TICK_PERIOD = 203
-TICKS_PER_16TH = 7
-
-NOTE_NAMES = {"C": 0, "C#": 1, "DB": 1, "D": 2, "D#": 3, "EB": 3, "E": 4, "F": 5,
-              "F#": 6, "GB": 6, "G": 7, "G#": 8, "AB": 8, "A": 9, "A#": 10, "BB": 10, "B": 11}
-
-
-def note_index(name: str) -> int:
-    """Semitones from C0: 'A4' -> 57."""
-    letter = name[:-1].upper()
-    octave = int(name[-1])
-    return octave * 12 + NOTE_NAMES[letter]
+# The first four entries also define the order of the course commands.
+# One page of each side plays for 512 ADPCM-A clocks, or three Timer B ticks.
+SONGS = [
+    ("Breakwater", 152, 24),
+    ("Vino Tinto", 132, 24),
+    ("Black Glass", 128, 24),
+    ("Flat Out", 176, 32),
+    ("Ignition", 144, 3),
+    ("Baja Tour", 144, 8),
+    ("Starting Grid", 120, 1),
+    ("Gold Dust", 156, 8),
+    ("Next Time", 124, 4),
+]
 
 
-def note_hz(index: int) -> float:
-    return 440.0 * 2.0 ** ((index - 57) / 12.0)
+def midi(note):
+    if isinstance(note, (int, float)):
+        return note
+    name, octv = note[:-1], int(note[-1])
+    return (
+        (octv + 1) * 12
+        + {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}[name[0]]
+        + name.count("#")
+        - name.count("b")
+    )
 
 
-def fnum_table() -> list[int]:
-    """F-numbers for C..B in block 4; block = octave of the note."""
-    out = []
-    for semitone in range(12):
-        f = note_hz(48 + semitone)
-        fnum = int(round(f * 144.0 * (1 << 20) / YM_CLOCK / 8.0))
-        out.append(fnum)
-    return out
+def harmony(symbol):
+    m = symbol.endswith("m")
+    root = midi(symbol.rstrip("m") + "2")
+    if root >= 42:
+        root -= 12
+    chord = [root, root + (3 if m else 4), root + 7]
+    return root, [p + 12 if p >= 39 else p + 24 for p in chord]
 
 
-def ssg_periods() -> list[int]:
-    return [max(1, min(4095, int(round(SSG_CLOCK / (16.0 * note_hz(i)))))) for i in range(96)]
+class Session:
+    def __init__(self, track):
+        _, bpm, self.bars = SONGS[track]
+        self.pages = round(self.bars * 240 / bpm * HZ / 512) if track != 6 else 110
+        self.step = self.pages * 512 / (self.bars * 16)
+        self.x = np.zeros((self.pages * 512, 2))
+        self.sends = np.zeros_like(self.x)
+        self.bar = 0
 
+    def put(self, beat, samples, volume, pan=0, send=0.08):
+        at = round((self.bar * 16 + beat) * self.step)
+        if at >= len(self.x):
+            return
+        left, right = math.sqrt(1 - pan), math.sqrt(1 + pan)
+        z = samples[: len(self.x) - at, None] * np.array([volume * left, volume * right])
+        self.x[at : at + len(z)] += z
+        self.sends[at : at + len(z)] += send * z
 
-# ------------------------------------------------------------ instruments --
-# Operators in musical order op1..op4 as (DT_MUL, TL, KS_AR, AM_DR, SR, SL_RR).
-# The YM's register order is op1, op3, op2, op4, handled on emission.
-INSTRUMENTS = {
-    "bass":  {"alg": 4, "fb": 4, "ops": [(0x01, 0x18, 0x1f, 0x0a, 0x02, 0x37),
-                                         (0x01, 0x06, 0x1f, 0x06, 0x03, 0x28),
-                                         (0x02, 0x26, 0x1f, 0x0c, 0x02, 0x47),
-                                         (0x00, 0x0a, 0x1f, 0x05, 0x02, 0x28)]},
-    "lead":  {"alg": 4, "fb": 3, "ops": [(0x02, 0x22, 0x1f, 0x08, 0x02, 0x27),
-                                         (0x01, 0x0c, 0x1f, 0x04, 0x01, 0x18),
-                                         (0x03, 0x2a, 0x1f, 0x0a, 0x02, 0x37),
-                                         (0x01, 0x10, 0x1f, 0x04, 0x01, 0x18)]},
-    "organ": {"alg": 7, "fb": 0, "ops": [(0x01, 0x16, 0x14, 0x02, 0x00, 0x08),
-                                         (0x02, 0x1c, 0x14, 0x02, 0x00, 0x08),
-                                         (0x04, 0x24, 0x14, 0x02, 0x00, 0x08),
-                                         (0x00, 0x1a, 0x14, 0x02, 0x00, 0x08)]},
-    "kick":  {"alg": 7, "fb": 0, "ops": [(0x00, 0x00, 0x1f, 0x12, 0x10, 0x0f),
-                                         (0x01, 0x7f, 0x1f, 0x1f, 0x1f, 0x0f),
-                                         (0x01, 0x7f, 0x1f, 0x1f, 0x1f, 0x0f),
-                                         (0x01, 0x7f, 0x1f, 0x1f, 0x1f, 0x0f)]},
-    # Two coupled pairs: low firing pulses and a slightly detuned upper
-    # exhaust harmonic. The long sustain lets pitch change without a click.
-    "motor": {"alg": 4, "fb": 5, "ops": [(0x01, 0x12, 0x1f, 0, 0, 0x0f),
-                                         (0x02, 0x09, 0x1f, 0, 0, 0x0f),
-                                         (0x13, 0x1b, 0x1f, 0, 0, 0x0f),
-                                         (0x24, 0x10, 0x1f, 0, 0, 0x0f)]},
-}
-INSTRUMENT_ORDER = ["bass", "lead", "organ", "kick", "motor"]
+    def key(self, kind, at, note, length, vol, pan=0, send=0.12, var=0):
+        count = max(50, round(length * self.step))
+        self.put(at, voice(kind, midi(note), count, var), vol, pan, send)
 
+    def strum(self, kind, at, notes, length, vol, pan, spread=0.046):
+        for i, key in enumerate(notes):
+            self.key(kind, at + i * spread, key, length, vol, pan, 0.19, i % 3)
 
-def instrument_bytes(name: str) -> list[int]:
-    inst = INSTRUMENTS[name]
-    ops = inst["ops"]
-    ordered = [ops[0], ops[2], ops[1], ops[3]]
-    out = []
-    for group in range(7):
-        for op in ordered:
-            out.append(op[group] if group < 6 else 0x00)
-    out.append((inst["fb"] << 3) | inst["alg"])
-    out.append(0xc0)
-    out += [0, 0]
-    assert len(out) == 32
-    return out
-
-
-# ------------------------------------------------------------------ songs --
-NOTE_OFF = 0x60
-EV_VOLUME = 0x61
-EV_INSTRUMENT = 0x62
-EV_DRUM = 0x63
-EV_END = 0x7f
-
-
-def wait_bytes(ticks: int) -> list[int]:
-    out = []
-    while ticks > 0:
-        chunk = min(128, ticks)
-        out.append(0x7f + chunk)
-        ticks -= chunk
-    return out
-
-
-class Track:
-    """One channel's event stream, built from tokens on a grid."""
-
-    def __init__(self, steps_per_bar: int) -> None:
-        self.data: list[int] = []
-        self.step_ticks = TICKS_PER_16TH * 16 // steps_per_bar
-        self.pending = 0
-
-    def flush(self) -> None:
-        self.data += wait_bytes(self.pending)
-        self.pending = 0
-
-    def bars(self, text: str, gate: float = 0.85, transpose: int = 0) -> None:
-        """Tokens: note name, '-' hold, '.' rest, or 'x' for a drum (see drums)."""
-        tokens = text.split()
-        i = 0
-        while i < len(tokens):
-            token = tokens[i]
-            length = 1
-            while i + length < len(tokens) and tokens[i + length] == "-":
-                length += 1
-            ticks = length * self.step_ticks
-            if token == ".":
-                self.pending += ticks
-            else:
-                self.flush()
-                self.data.append(note_index(token) + transpose)
-                on = max(1, int(ticks * gate))
-                self.data += wait_bytes(on)
-                self.data.append(NOTE_OFF)
-                self.pending += ticks - on
-            i += length
-
-    def drums(self, text: str, hits: dict[str, tuple[int, int]]) -> None:
-        """Tokens map to (noise period, volume); '.' rests."""
-        for token in text.split():
-            if token == ".":
-                self.pending += self.step_ticks
+    def melody(self, kind, text, level, pan=0, harmonize=False):
+        # Each cell occupies an eighth unless the bar has sixteen cells.
+        # A dash sustains the preceding note. A dot is a rest.
+        cells = text.split()
+        assert len(cells) in (8, 16), text
+        dt = 16 / len(cells)
+        for j, key in enumerate(cells):
+            if key in (".", "-"):
                 continue
-            period, volume = hits[token]
-            self.flush()
-            self.data += [EV_VOLUME, volume, EV_DRUM, period]
-            self.pending += self.step_ticks
+            n = 1
+            while j + n < len(cells) and cells[j + n] == "-":
+                n += 1
+            self.key(
+                kind,
+                j * dt,
+                key,
+                dt * (n - 0.10),
+                level * (1 if j % 2 == 0 else 0.91),
+                pan,
+                0.37,
+                j % 3,
+            )
+            if harmonize and (n > 1 or j % 2 == 0):
+                self.key(
+                    "horn" if kind == "brass" else "steel",
+                    j * dt + 0.08,
+                    midi(key) - 12,
+                    dt * (n - 0.14),
+                    level * 0.49,
+                    -0.36,
+                    0.28,
+                )
 
-    def instrument(self, index: int) -> None:
-        self.flush()
-        self.data += [EV_INSTRUMENT, index]
+    def hit(self, name, at, level, pan=0, send=0.11):
+        self.put(at, drum(name, (int(at) + self.bar) % 3), level, pan, send)
 
-    def volume(self, value: int) -> None:
-        self.flush()
-        self.data += [EV_VOLUME, value]
+    def kit(self, kicks, latin=False, half=False, metal=False, fill=False):
+        b = self.bar
+        for i in kicks:
+            self.hit("kick", i, 0.92 if i % 4 == 0 else 0.72, 0, 0.018)
+        for i in [8] if half else [4, 12]:
+            self.hit("snare", i + 0.045, 0.72, 0.07, 0.32)
+            self.hit("clap", i + 0.12, 0.34 if latin else 0.24, -0.25, 0.25)
+        count = 16 if latin else 8
+        for i in range(count):
+            at = i * 16 / count + 0.066 * (i % 2)
+            name = (
+                "shaker"
+                if latin
+                else "ride"
+                if metal and i % 2 == 0
+                else "open"
+                if i % 4 == 3
+                else "hat"
+            )
+            self.hit(name, at, 0.22 if i % 2 else 0.15, -0.38 if i % 2 else 0.32)
+        if b % 4 == 0:
+            self.hit("crash", 0, 0.42, 0.54, 0.38)
+        if b % 2 == 1:
+            self.hit("snare", 7, 0.17, -0.23)
+        if fill:
+            for i, (name, pan) in enumerate(
+                [("snare", 0.1), ("tomh", -0.45), ("tomm", 0.06), ("toml", 0.49)]
+            ):
+                self.hit(name, 12 + i, 0.5, pan, 0.25)
+            self.hit("open", 15.5, 0.22, -0.34)
 
-    def finish(self) -> list[int]:
-        self.flush()
-        return self.data + [EV_END]
+    def finish(self, level=0.235):
+        # Dotted-eighth repeats bounce across the speakers. The short,
+        # unsynchronised reflections give the kit a small live room.
+        ret = filt(self.sends, 3900)
+        for beats, amount in [(3, 0.53), (6, 0.26), (9, 0.14)]:
+            d = round(self.step * beats)
+            self.x[d:] += amount * ret[:-d, :: -1 if beats != 6 else 1]
+        for i, delay in enumerate(
+            [0.022, 0.037, 0.051, 0.067, 0.082, 0.103, 0.129, 0.163, 0.196, 0.234, 0.302]
+        ):
+            d = int(delay * HZ)
+            self.x[d:, i % 2] += 0.32 * math.exp(-delay * 8) * ret[:-d, 1 - i % 2]
+        # Decorrelated diffuse tails keep the stereo image alive between
+        # notes. Widen above the bass register only.
+        for side in range(2):
+            t = np.arange(round(0.88 * HZ)) / HZ
+            tail = noise(t, 409 + side) * np.exp(-t * 6.6) * np.minimum(1, t * 50)
+            tail[:400] = 0
+            tail *= 0.74 / np.linalg.norm(tail)
+            self.x[:, side] += oaconvolve(ret[:, side], tail)[: len(self.x)]
+        sides = filt(self.x[:, 0] - self.x[:, 1], 210, "high") * 0.38
+        self.x[:, 0] += sides
+        self.x[:, 1] -= sides
+        return master(self.x, level)
 
 
-def ensenada_song() -> list[list[int]]:
-    """'Pacific Run': a driving surf-rock loop in A, thirty-two bars.
-
-    Chords: A A F#m F#m D D E E, twice, with the lead answering itself the
-    second time around. The bridge drops to half time before the final solo.
-    """
-    bass = Track(8)
-    bass.instrument(INSTRUMENT_ORDER.index("bass"))
-    bass_line = {
-        "A": "A2 A2 A3 A2 A2 A3 A2 E3", "F#m": "F#2 F#2 F#3 F#2 F#2 F#3 F#2 C#3",
-        "D": "D3 D3 D4 D3 D3 D4 D3 A3", "E": "E3 E3 E4 E3 E3 E4 E3 B3",
-    }
-    progression = ["A", "A", "F#m", "F#m", "D", "D", "E", "E"]
-    for _ in range(2):
-        for chord in progression:
-            bass.bars(bass_line[chord], gate=0.7)
-
-    lead = Track(8)
-    lead.instrument(INSTRUMENT_ORDER.index("lead"))
-    phrase_one = [
-        "E5 . C#5 . A4 . B4 .", "C#5 - - - A4 . . .",
-        "F#4 . A4 . C#5 . E5 .", "F#5 - - - E5 . . .",
-        "D5 . E5 . F#5 . A5 .", "F#5 - - - E5 . D5 .",
-        "E5 . D5 . C#5 . B4 .", "E5 - - - - - - -",
+def coast(s):
+    # A fast picked E-minor riff, a climbing B section, open chorus
+    # and a final call and answer between the two guitar parts.
+    changes = "Em C G D Em C Am B C D Em Em C Am D B Em G C D Em C B B"
+    chords = changes.split()
+    riffs = [
+        "E5 - B4 D5 E5 G5 F#5 D5",
+        "E5 - G4 A4 B4 - G4 .",
+        "B4 D5 G5 - F#5 D5 B4 A4",
+        "F#4 - A4 D5 - A4 D5 F#5",
+        "G5 - F#5 E5 B4 D5 E5 -",
+        "E5 D5 C5 - E5 G5 E5 C5",
+        "A4 - C5 E5 G5 - A5 G5",
+        "F#5 - D#5 - B4 D#5 F#5 .",
+        "G4 C5 - D5 E5 - - G5",
+        "F#5 A5 - F#5 D5 - B4 A4",
+        "G4 B4 E5 - G5 - E5 D5",
+        "B4 - E5 D5 B4 - A4 B4",
+        "C5 E5 G5 - E5 - G5 A5",
+        "A5 - G5 E5 C5 - B4 C5",
+        "D5 F#5 A5 - - G5 F#5 E5",
+        "D#5 - - F#5 B4 . D#5 F#5",
+        "E5 - - G5 F#5 E5 D5 B4",
+        "G5 - D5 B4 D5 - B4 A4",
+        "G4 C5 E5 G5 - E5 D5 C5",
+        "A4 D5 F#5 - A5 - G5 F#5",
+        "E5 G5 B5 - A5 G5 F#5 E5",
+        "G5 - E5 C5 A4 G4 E4 G4",
+        "F#4 B4 D#5 F#5 B5 - A5 F#5",
+        "D#5 - B4 . A4 B4 D5 D#5",
     ]
-    phrase_two = [
-        "A5 . G#5 . E5 . C#5 .", "A5 - - - E5 . C#5 .",
-        "F#5 . E5 . C#5 . A4 .", "F#5 - - - - - . .",
-        "D5 . F#5 . A5 . B5 .", "A5 - - - F#5 . D5 .",
-        "E5 . G#5 . B5 . G#5 .", "E5 - - - - - - -",
+    for b, c in enumerate(chords):
+        s.bar = b
+        r, tri = harmony(c)
+        s.kit([0, 6, 8, 11, 14] if b % 2 else [0, 3, 6, 8, 10], fill=b % 8 == 7)
+        for j, k in enumerate([0, 0, 7, 0, 12, 7, 0, 7 if b % 2 else 12]):
+            s.key("bass", 2 * j, r + k, 1.84, 0.42 if j % 2 == 0 else 0.35, send=0.01)
+        s.strum("steel", 0, tri, 7, 0.17, 0.65)
+        s.strum("steel", 8, tri, 6, 0.16, 0.67)
+        for j in [0, 6, 10] if b < 8 else [0, 3, 6, 9, 12, 14]:
+            s.key("chug", j, r + 12, 2.6 if j % 3 == 0 else 1.35, 0.23, -0.62, 0.13)
+        s.melody("surf" if b < 8 or b % 4 == 3 else "lead", riffs[b], 0.43, -0.06, b >= 16)
+        if b >= 8:
+            s.strum("pad", 0, [k + 12 for k in tri], 15.9, 0.089, -0.27)
+    return s.finish()
+
+
+def valley(s):
+    changes = "Am G F E Am Dm F E Dm Am G E Dm F G E Am G F E Dm Am E E"
+    chords = changes.split()
+    riffs = [
+        ". E5 A5 - G5 E5 . C5",
+        "D5 - . B4 G4 B4 D5 .",
+        "A4 C5 F5 - E5 C5 A4 .",
+        "B4 - G#4 B4 E5 - D5 B4",
+        "C5 . E5 A5 - E5 G5 .",
+        "F5 D5 . A4 C5 D5 F5 E5",
+        "C5 - A4 C5 A4 . G4 A4",
+        "G#4 B4 . D5 E5 - . E4",
+        "F4 A4 D5 - . F5 E5 D5",
+        "C5 E5 A5 - E5 - . C5",
+        "B4 - D5 G5 . B5 A5 G5",
+        "G#5 - E5 . B4 G#4 B4 D5",
+        "D5 . F5 A5 - F5 E5 D5",
+        "C5 - F5 . C5 A4 G4 F4",
+        "G4 B4 D5 - G5 E5 D5 B4",
+        "E5 - . D5 B4 G#4 E4 .",
+        "A4 C5 E5 - A5 G5 E5 C5",
+        "B4 - D5 . G5 - B5 A5",
+        "A5 - F5 E5 C5 - A4 .",
+        "G#4 B4 E5 - D5 B4 . E5",
+        "F5 - A5 F5 D5 . C5 A4",
+        "C5 E5 - A5 G5 E5 C5 .",
+        "B4 . D5 B4 E5 . G#5 -",
+        "B5 - G#5 E5 D5 B4 G#4 .",
     ]
-    for bar in phrase_one + phrase_two:
-        lead.bars(bar, gate=0.9)
+    for b, c in enumerate(chords):
+        s.bar = b
+        r, tri = harmony(c)
+        s.kit([0, 6, 10, 14] if b % 2 == 0 else [0, 3, 8, 11], latin=True, fill=b % 8 == 7)
+        for j in [0, 3, 6, 10, 12] if b % 2 == 0 else [2, 4, 7, 10, 14]:
+            s.hit("rim" if j % 2 else "conga", j + 0.06, 0.245, 0.52)
+        for j in [5, 9, 15]:
+            s.hit("bongo", j, 0.15, -0.61)
+        for at, pitch, duration in [
+            (0, 0, 3),
+            (5, 12, 1.2),
+            (6, 7, 3.3),
+            (10, 0, 1.4),
+            (12, 12, 1.8),
+            (15, 7, 1),
+        ]:
+            s.key("rubber", at, r + pitch, duration, 0.415, send=0.01)
+        for j in [2, 5, 8, 11, 14]:
+            voicing = [k + (12 if k < 54 else 0) for k in tri]
+            s.strum("keys" if 8 <= b < 16 else "nylon", j, voicing, 1.95, 0.205, -0.51, 0.08)
+            s.key("nylon", j + 0.87, voicing[j % 3] + 12, 1.5, 0.145, 0.51)
+        if b % 2 == 1 or b >= 16:
+            for at in [3, 9, 14]:
+                s.strum("brass", at, [k + 12 for k in tri], 1.34, 0.105, 0.48)
+        s.melody(
+            "nylon" if 8 <= b < 16 else "brass", riffs[b], 0.49 if 8 <= b < 16 else 0.39, 0.06, b >= 16
+        )
+    return s.finish()
 
-    pad = Track(4)
-    pad.instrument(INSTRUMENT_ORDER.index("organ"))
-    pad_line = {"A": "C#4 - - -", "F#m": "A3 - - -", "D": "F#3 - - -", "E": "G#3 - - -"}
-    for _ in range(2):
-        for chord in progression:
-            pad.bars(pad_line[chord], gate=0.95)
 
-    kick = Track(4)
-    kick.instrument(INSTRUMENT_ORDER.index("kick"))
-    for _ in range(16):
-        kick.bars("A2 A2 A2 A2", gate=0.5)
-
-    arp_a = Track(16)
-    arp_a.volume(8)
-    arps = {"A": "A3 C#4 E4 A4", "F#m": "F#3 A3 C#4 F#4", "D": "D3 F#3 A3 D4", "E": "E3 G#3 B3 E4"}
-    for _ in range(2):
-        for chord in progression:
-            notes = arps[chord].split()
-            arp_a.bars(" ".join(notes * 4), gate=0.6)
-
-    arp_b = Track(8)
-    arp_b.volume(7)
-    stabs = {"A": ". E4 . . . E4 . E4", "F#m": ". C#4 . . . C#4 . C#4",
-             "D": ". A3 . . . A3 . A3", "E": ". B3 . . . B3 . B3"}
-    for _ in range(2):
-        for chord in progression:
-            arp_b.bars(stabs[chord], gate=0.4)
-
-    hats = Track(8)
-    kit = {"h": (2, 6), "s": (12, 13), "o": (4, 9)}
-    for bar in range(16):
-        pattern = "h h s h h h s o" if bar % 4 != 3 else "h h s h s h s s"
-        hats.drums(pattern, kit)
-
-    # Leave space for the engine in the lower register of the bridge.
-    # The lead climbs an octave back into the original riff at the loop.
-    bridge = ["D", "E", "F#m", "F#m", "D", "E", "A", "A"]
-    solo = ["F#m", "D", "A", "E", "F#m", "D", "E", "E"]
-    melody = [
-        ". . A4 - F#4 - E4 .", "G#4 - B4 - . . . E4",
-        "F#4 - - - C#4 . E4 .", "F#4 - - - - - . .",
-        ". D4 F#4 A4 - - F#4 .", "E4 - B4 - G#4 . B4 .",
-        "C#5 - - B4 A4 - E4 .", ". E4 A4 B4 C#5 - E5 .",
-        "F#5 - C#5 A4 . A4 C#5 E5", "D5 - F#5 A5 - F#5 E5 D5",
-        "C#5 . A4 C#5 E5 - A5 .", "G#5 - F#5 E5 . B4 C#5 E5",
-        "A5 - E5 F#5 C#5 . A4 B4", "D5 - A4 D5 F#5 A5 - .",
-        "B5 A5 G#5 E5 B4 - E5 .", "G#5 - B5 - - . . .",
+def night(s):
+    changes = "C#m A E B C#m A F#m G# A B C#m E A B F#m G# C#m B A G# F#m A B G#"
+    chords = changes.split()
+    riffs = [
+        "G#4 - C#5 - - . E5 F#5",
+        "E5 - - C#5 - - B4 A4",
+        "B4 - G#4 . B4 E5 - B4",
+        "D#5 - F#5 - - E5 D#5 .",
+        "E5 - G#5 - B5 - G#5 E5",
+        "C#5 - - B4 C#5 - E5 -",
+        "A4 C#5 - E5 F#5 A5 - E5",
+        "D#5 - C5 - G#4 - . .",
+        "A4 - E5 - - - C#5 B4",
+        "F#4 B4 - D#5 F#5 - E5 D#5",
+        "E5 - C#5 - B4 G#4 E4 G#4",
+        "B4 - - G#4 E5 - F#5 G#5",
+        "A5 - - E5 - C#5 B4 A4",
+        "B4 D#5 F#5 - - G#5 F#5 .",
+        "C#5 - E5 - - F#5 A5 F#5",
+        "G#5 - - - D#5 - . .",
+        "C#5 E5 G#5 - - E5 D#5 C#5",
+        "B4 - F#4 - B4 D#5 F#5 A5",
+        "G#5 E5 C#5 - E5 - B4 A4",
+        "G#4 - C5 D#5 - - G#5 .",
+        "F#5 - C#5 - A4 - C#5 E5",
+        "C#5 - A4 C#5 E5 G#5 A5 -",
+        "B5 - A5 F#5 D#5 - F#5 B4",
+        "C5 - D#5 - G#5 - D#5 C5",
     ]
-    for n, chord in enumerate(bridge + solo):
-        root, third, fifth, high = arps[chord].split()
-        low = bass_line[chord].split()[0]
-        bass.bars(f"{low} - . {fifth} {low} . {root} ." if n < 8 else bass_line[chord], gate=.78)
-        lead.bars(melody[n], gate=.87)
-        pad.bars(pad_line[chord] if n < 8 else f". {third} . {fifth}", gate=.85)
-        kick.bars("A2 . A2 ." if n < 7 else "A2 A2 A2 A2", gate=.48)
-        run = [high, fifth, third, fifth, root, third, fifth, third]
-        arp_a.bars(" ".join(run + (["."] * 8 if n < 8 else run[::-1])), gate=.66)
-        arp_b.bars(stabs[chord] if n >= 8 else f". . {third} - . {root} . .", gate=.55)
-        if n in (7, 15):
-            hats.drums("s . s s h s s o", kit)
-        else:
-            hats.drums("h . h h s . h o" if n < 8 else "h h s o h h s h", kit)
-
-    return [bass.finish(), lead.finish(), pad.finish(), kick.finish(),
-            arp_a.finish(), arp_b.finish(), hats.finish()]
-
-
-# The rhythm sections use the same seven hardware channels as Pacific Run.
-# Each part consumes exactly one bar per chord, keeping the loops phase locked.
-TRIADS = {
-    "Am": "A2 C4 E4 A4", "G": "G2 B3 D4 G4", "F": "F2 A3 C4 F4",
-    "E": "E2 G#3 B3 E4", "Dm": "D3 F4 A4 D5", "C": "C3 E4 G4 C5",
-    "C#m": "C#3 E4 G#4 C#5", "A": "A2 C#4 E4 A4", "B": "B2 D#4 F#4 B4",
-    "F#m": "F#2 A3 C#4 F#4", "D": "D3 F#4 A4 D5", "Bm": "B2 D4 F#4 B4",
-}
+    for b, c in enumerate(chords):
+        s.bar = b
+        r, tri = harmony(c)
+        half = 8 <= b < 16
+        s.kit([0, 6, 11] if half else [0, 4, 8, 12], half=half, fill=b % 8 == 7)
+        for j in [0, 3, 6, 8, 10, 13]:
+            s.key("sub", j, r + (12 if j in (3, 10) else 0), 2.38, 0.46, send=0.02)
+        for pan, detune in [(-0.73, -0.075), (0.73, 0.075)]:
+            s.strum("pad", 0, [p + detune for p in tri], 16, 0.136, pan)
+        for j in range(16):
+            if half and j % 2 == 0:
+                continue
+            pitch = tri[(j + int(j > 7)) % 3] + (12 if j % 4 != 2 else 24)
+            s.key("pulse", j, pitch, 1.48, 0.111 if j % 2 else 0.076, math.sin(j * 1.3) * 0.8, 0.29)
+        s.melody("bell" if half else "wide", riffs[b], 0.38, 0.03, b >= 16)
+        if half:
+            s.strum("keys", 6, tri, 9, 0.186, -0.26)
+    return s.finish(0.22)
 
 
-def tour_song(stage):
-    bass, lead, pad, kick, arps, reply, drums = [Track(n) for n in (8,8,4,8,16,8,8)]
-    for channel, instrument in zip((bass,lead,pad,kick), ("bass","lead","organ","kick")):
-        channel.instrument(INSTRUMENT_ORDER.index(instrument))
-    arps.volume(7)
-    reply.volume(7 if stage != 2 else 6)
-    if stage == 1:  # Vino Tinto. Syncopated chord stabs against a descending bass.
-        changes = "Am G F E Am G F E Dm Am F E Dm C F E"
-        melody = [
-            "A4 . C5 E5 - C5 B4 A4", "G4 - . B4 D5 G5 D5 .",
-            "A4 . C5 F5 - E5 C5 A4", "G#4 - B4 . E5 - - .",
-            "A5 G5 E5 . C5 - E5 .", "G5 . D5 B4 . D5 B4 G4",
-            "F4 A4 C5 - A4 F4 C5 .", "B4 - G#4 B4 E5 - - .",
-            "F5 - E5 D5 A4 . D5 .", "E5 C5 . A4 - . E4 A4",
-            "C5 . F5 - E5 C5 . A4", "B4 G#4 . B4 E5 - . .",
-            "A4 D5 . F5 E5 D5 A4 .", "G4 . C5 - E5 G5 E5 .",
-            "A5 . F5 C5 - A4 . F4", "E4 G#4 B4 D5 E5 - . G#4"]
-    elif stage == 2:  # Black Glass. Half-time kick with a high delayed answer.
-        changes = "C#m A E B C#m A E B F#m A C#m B F#m A B B"
-        melody = [
-            ". . G#4 - - E4 C#4 .", "A4 - - - E4 . . .",
-            "B4 - E5 - - - B4 .", "F#4 - - D#4 - . . .",
-            "G#4 . B4 . C#5 - - -", ". . E5 - C#5 - A4 .",
-            "G#4 - - E4 - G#4 B4 .", "F#4 - - - . . . .",
-            "C#5 - A4 - - . F#4 .", "E5 - - - C#5 B4 A4 .",
-            "G#4 - - . E5 - C#5 .", "D#5 - B4 - - - . .",
-            "F#5 - - E5 C#5 - . .", "A4 - C#5 - E5 - - .",
-            "D#5 - - F#5 - D#5 B4 .", "F#4 - - - - . B3 ."]
-    else:  # Redline. Octave bass and a double-time lead in D.
-        changes = "D G Bm A D G Bm A G A D Bm G A Bm A"
-        melody = [
-            "D5 D5 . F#5 A5 - F#5 D5", "B4 D5 G5 . D5 . B4 A4",
-            "B4 - D5 F#5 B5 A5 F#5 D5", "E5 C#5 . A4 E5 . A5 .",
-            "A5 F#5 D5 . A4 D5 F#5 A5", "G5 . D5 B4 G4 B4 D5 .",
-            "F#5 - A5 B5 - A5 F#5 D5", "E5 - C#5 E5 A5 - . .",
-            "G5 . G5 . F#5 E5 D5 .", "A5 - E5 C#5 E5 . A4 .",
-            "F#5 E5 D5 . A4 F#4 A4 D5", "F#5 - - D5 B4 . F#4 B4",
-            "B4 B4 D5 . G5 D5 B4 .", "C#5 E5 A5 - E5 . C#5 A4",
-            "B4 D5 F#5 . B5 - A5 F#5", "E5 - A5 . E5 C#5 A4 ."]
-    kit = {"h": (2,6), "s": (12,12), "o": (4,9)}
-    assert len(changes.split()) == len(melody) == 16
-    for bar, (chord, tune) in enumerate(zip(changes.split(), melody)):
-        assert len(tune.split()) == 8
-        low, third, fifth, top = TRIADS[chord].split()
-        root = low[:-1]+str(int(low[-1])+1)
-        lead.bars(tune, gate=(.75,.93,.80)[stage-1])
-        if stage == 1:
-            bass.bars(f"{low} - . {root} . {low} {fifth} .", gate=.74)
-            kick.bars("A2 . . A2 . . A2 .", gate=.42)
-            pad.bars(f". {third} . {fifth}", gate=.5)
-            arps.bars(f"{root} {third} {fifth} . {top} . {fifth} . . {third} {fifth} {top} . {fifth} {third} .", gate=.55)
-            reply.bars(f". . {fifth} . . {third} . {fifth}", gate=.36)
-            beat = "h h s h o s h s"
-        elif stage == 2:
-            bass.bars(f"{low} - {root} . . {low} - {root}", gate=.9)
-            kick.bars("A2 . . . A2 . . A2", gate=.44)
-            pad.bars(f"{third} - - -", gate=.92)
-            arps.bars(" ".join([root, ".", fifth, third, top, ".", fifth, "."]*2), gate=.72)
-            reply.bars(f". . . {top} - . {fifth} .", gate=.66)
-            beat = "h . h h s . h o"
-        else:
-            bass.bars(f"{low} {root} {low} {root} {low} {low} {root} {low}", gate=.68)
-            kick.bars("A2 . A2 . A2 . A2 .", gate=.48)
-            pad.bars(f"{third} - {fifth} .")
-            arps.bars(" ".join([root, third, fifth, top, fifth, third, fifth, third]*2), gate=.51)
-            reply.bars(f". {top} . {fifth} . {top} {fifth} .", gate=.38)
-            beat = "h o s h h h s o"
-        drums.drums(beat if bar%4 != 3 else "h h s h s o s s", kit)
-    return [part.finish() for part in (bass, lead, pad, kick, arps, reply, drums)]
+def desert(s):
+    changes = "Dm Bb F C Dm Bb Gm A Bb C Dm F Bb Gm C A Dm C Bb A Gm Bb Dm A Dm Bb F C Gm Bb A A"
+    chords = changes.split()
+    riffs = [
+        "D5 - A4 C5 D5 F5 E5 C5",
+        "D5 F5 Bb5 - A5 F5 D5 .",
+        "C5 - A4 C5 F5 G5 A5 F5",
+        "E5 - G5 E5 C5 - G4 C5",
+        "D5 E5 F5 A5 - F5 D5 C5",
+        "Bb4 D5 F5 - A5 Bb5 A5 F5",
+        "G5 D5 Bb4 D5 G4 Bb4 D5 F5",
+        "E5 - C#5 A4 E5 . C#5 E5",
+        "F5 - - D5 Bb4 D5 F5 G5",
+        "E5 G5 C6 - G5 - F5 E5",
+        "D5 - A5 - G5 F5 D5 C5",
+        "C5 F5 A5 - F5 C5 A4 C5",
+        "D5 Bb4 D5 F5 Bb5 - A5 G5",
+        "G5 - D5 G5 F5 D5 Bb4 .",
+        "G4 C5 E5 G5 C6 G5 E5 C5",
+        "A4 E5 C#5 A4 A5 - G5 E5",
+        "D5 . D5 F5 - A5 . F5",
+        "E5 . G5 . E5 D5 C5 -",
+        "D5 . F5 - A5 Bb5 A5 .",
+        "C#5 E5 - C#5 A4 . E5 -",
+        "G5 . D5 Bb4 D5 - G5 F5",
+        "F5 - D5 . F5 - A5 Bb5",
+        "A5 . G5 F5 E5 F5 D5 .",
+        "C#5 E5 A5 - - E5 C#5 .",
+        "D5 F5 A5 - - G5 F5 E5",
+        "D5 - Bb4 D5 F5 G5 A5 Bb5",
+        "A5 F5 C5 A4 C5 F5 G5 A5",
+        "G5 - E5 - C5 D5 E5 C5",
+        "Bb4 D5 G5 Bb5 - A5 G5 F5",
+        "D5 Bb4 D5 F5 A5 Bb5 A5 F5",
+        "E5 C#5 A4 C#5 E5 G5 A5 C#6",
+        "A5 - G5 E5 C#5 E5 A4 C#5",
+    ]
+    for b, c in enumerate(chords):
+        s.bar = b
+        r, tri = harmony(c)
+        bridge = 16 <= b < 24
+        s.kit(
+            [0, 5, 7, 10, 14] if bridge else [0, 2, 6, 8, 10, 15],
+            half=bridge,
+            metal=True,
+            fill=b % 4 == 3,
+        )
+        for j in range(8):
+            s.key("bass", j * 2, r + (7 if j in [3, 7] else 0), 1.91, 0.404, send=0.01)
+            if bridge and j % 3:
+                continue
+            for v, pan in enumerate((-0.76, 0.76)):
+                s.key(
+                    "chug",
+                    j * 2 + v * 0.055,
+                    r + 12 + v * 0.09,
+                    1.2 if j % 4 else 2,
+                    0.165,
+                    pan,
+                    0.08,
+                    v,
+                )
+        if bridge or b >= 24:
+            s.strum("wide", 0, tri, 14, 0.12, 0.4)
+        s.melody("wide" if bridge else "lead", riffs[b], 0.414, -0.08, b % 8 >= 4)
+    return s.finish()
 
 
-SONGS = [("ensenada", ensenada_song), ("valle", lambda: tour_song(1)),
-         ("ojos", lambda: tour_song(2)), ("felipe", lambda: tour_song(3))]
+def marquee(s, track):
+    if track == 6:
+        # A three-second grid bed leaves space for the actual lamp sequence.
+        t = np.arange(len(s.x)) / HZ
+        for side in range(2):
+            w = noise(t, 361 + side)
+            air = filt(w, [350, 2600], "band") * gate(t, 0.27, 0.11)
+            choir = sum(sine(t * (244 + j * 21) + 0.4 * sine((3 + j / 7) * t)) for j in range(14))
+            s.x[:, side] = air * (0.14 + 0.06 * sine(t * 1.6)) + 0.023 * choir
+            s.x[:, side] += 0.17 * sine(sweep(t, 48, 72, 1.0)) + 0.043 * saw(102 * t)
+        for j in range(12, 16):
+            s.hit("tomm", j, 0.22)
+        return s.finish(0.105)
+    if track == 4:
+        # Three hits under the team splash, ending in a drum pickup.
+        for b, p in enumerate([("D3", "F4", "A4"), ("Bb2", "D4", "F4"), ("C3", "E4", "G4")]):
+            s.bar = b
+            s.strum("wide", 0, list(map(midi, p)), 14, 0.32, -0.43)
+            s.strum("brass", 0.1, list(map(midi, p)), 8, 0.34, 0.41)
+            s.hit("kick", 0, 1)
+            s.hit("crash", 0, 0.48, -0.25)
+            if b == 2:
+                s.kit([0, 6, 10], fill=True)
+            s.key("lead", 8, p[2], 6, 0.33, 0, 0.4)
+        return s.finish(0.209)
+    if track == 5:
+        changes = "Dm Bb C A Dm F Gm A"
+        theme = [
+            "D5 . A4 D5 F5 - E5 D5",
+            "F5 - D5 Bb4 A4 - Bb4 D5",
+            "C5 E5 - G5 C6 G5 E5 C5",
+            "C#5 E5 A5 - - . E5 C#5",
+            "D5 - F5 A5 - G5 F5 E5",
+            "A4 C5 F5 - A5 F5 E5 C5",
+            "Bb4 D5 G5 - A5 G5 F5 D5",
+            "C#5 . A4 C#5 E5 - A5 -",
+        ]
+    elif track == 7:
+        changes = "D G A D Bm G A D"
+        theme = [
+            "D5 A4 D5 F#5 A5 - A5 A5",
+            "B5 - G5 D5 G5 - F#5 E5",
+            "C#5 E5 A5 - E5 C#5 B4 A4",
+            "F#5 - D5 - - . F#5 A5",
+            "B5 F#5 D5 - B4 D5 F#5 A5",
+            "G5 . G5 D5 B4 D5 G5 B5",
+            "A5 E5 C#5 A4 E5 - C#5 E5",
+            "D5 - - - . . A4 C#5",
+        ]
+    else:
+        changes = "Bm G Em F#"
+        theme = [
+            "F#5 - D5 - B4 A4 F#4 .",
+            "G4 - B4 D5 - B4 A4 G4",
+            "E4 G4 B4 - D5 E5 - B4",
+            "A#4 - F#4 - - . . .",
+        ]
+    for b, c in enumerate(changes.split()):
+        s.bar = b
+        r, tri = harmony(c)
+        s.kit([0, 6, 8, 11], half=track == 8, fill=b % 4 == 3)
+        for j in (0, 4, 6, 9, 12, 14):
+            s.key("bass", j, r + (12 if j % 3 else 0), 1.85, 0.4)
+        s.strum("pad", 0, tri, 15.9, 0.16, 0.4)
+        for j in [0, 6, 10, 14]:
+            s.strum("brass", j, tri, 1.78, 0.162, -0.53)
+        s.melody("keys" if track == 8 else "brass", theme[b], 0.44, 0.12, True)
+        if track != 8:
+            s.key("chug", 0, r + 12, 5, 0.26, 0.66)
+    return s.finish()
 
 
-
-# --------------------------------------------------------------- emission --
-
-def db(values: list[int]) -> str:
-    lines = []
-    for i in range(0, len(values), 16):
-        lines.append("        .db     " + ", ".join(f"0x{v & 0xff:02x}" for v in values[i:i + 16]))
-    return "\n".join(lines)
-
-
-def main() -> None:
-    report = json.loads((OUT / "gen/audio_report.json").read_text(encoding="utf-8"))
-    lines = ["; Generated by tools/ngsong.py.  Do not edit.", "",
-             f"tick_period:\n        .db     {TICK_PERIOD}", "",
-             "fnum_table:"]
-    fn = []
-    for value in fnum_table():
-        fn += [value & 0xff, (value >> 8) & 0x07]
-    lines += [db(fn), "", "ssg_period_table:"]
-    sp = []
-    for value in ssg_periods():
-        sp += [value & 0xff, (value >> 8) & 0x0f]
-    lines += [db(sp), "", "effect_table:"]
-    effects = [s for s in report["samples"] if s["codec"] == "adpcm_a"]
-    table = []
-    for index in range(16):
-        if index < len(effects):
-            s = effects[index]
-            # Six physical ADPCM-A voices. Pair mutually exclusive cues,
-            # leaving room for contact, boost and a pass to overlap.
-            channel = [0, 1, 2, 3, 4, 5, 4, 5, 2, 2, 5, 3][index]
-            # Preserve headroom when a pass, boost and landing coincide.
-            level = 0xdb if index < 6 else 0xd8
-            table += [1 << channel, level, s["start_page"] & 0xff, s["start_page"] >> 8,
-                      s["end_page"] & 0xff, s["end_page"] >> 8]
-        else:
-            table += [0, 0, 0, 0, 0, 0]
-    lines += [db(table), ""]
-    lines += ["engine_pitch_table:"]
-    pitch = []
-    for step in range(63):
-        hz = 35 + 118 * step / 62
-        fnum = round(hz * 144 * (1 << 20) / YM_CLOCK / 2)  # block 2
-        pitch += [0x10 | (fnum >> 8), fnum & 0xff]
-    lines += [db(pitch), "", "instrument_table:"]
-    for name in INSTRUMENT_ORDER:
-        lines.append(f"; {name}")
-        lines.append(db(instrument_bytes(name)))
-    while len(INSTRUMENT_ORDER) < 8:
-        INSTRUMENT_ORDER.append("kick")
-    lines += ["", "song_table:"]
-    for name, _ in SONGS:
-        lines.append(f"        .dw     song_{name}")
-    for name, build in SONGS:
-        channels = build()
-        lines += ["", f"song_{name}:"]
-        for index in range(7):
-            lines.append(f"        .dw     song_{name}_ch{index}, song_{name}_ch{index}_loop")
-        for index, data in enumerate(channels):
-            # The instrument and volume prefix runs once; the loop restarts
-            # after it.
-            prefix = 0
-            while prefix < len(data) and data[prefix] in (EV_INSTRUMENT, EV_VOLUME):
-                prefix += 2
-            lines.append(f"song_{name}_ch{index}:")
-            if prefix:
-                lines.append(db(data[:prefix]))
-            lines.append(f"song_{name}_ch{index}_loop:")
-            lines.append(db(data[prefix:]))
-    total = sum(len(build()[i]) for _, build in SONGS for i in range(7))
-    (OUT / "songdata.s").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print(f"SONG PASS: {len(SONGS)} song(s), {total} event bytes")
-
-
-if __name__ == "__main__":
-    main()
+def render(track):
+    session = Session(track)
+    if track < 4:
+        return (coast, valley, night, desert)[track](session)
+    return marquee(session, track)

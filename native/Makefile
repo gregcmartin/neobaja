@@ -68,20 +68,27 @@ $(GEN)/assets.c $(GEN)/bajanew_assets.c $(GEN)/road_maps.inc $(GEN)/assets.h $(G
 
 # The checked-in sheets are sufficient for a fresh cartridge build.
 # Original art can be converted separately with tools/build_assets.py.
-$(GEN)/.compiled: $(addprefix $(ROOT)/tools/,build_assets.py compile_cartridge.py road_strips.py tour_art.py bajaart.py fixfont.py) $(ROOT)/src/sim.c $(ROOT)/include/baja/sim.h $(FORGE68)/tools/ngasset.py $(ROOT)/assets/manifest.json $(wildcard $(ROOT)/assets/source/*.png)
+$(GEN)/.compiled: $(addprefix $(ROOT)/tools/,build_assets.py compile_cartridge.py road_strips.py tour_art.py tour_scenery.py tour_polish.py tour_interface.py tour_trackside.py bajaart.py fixfont.py) $(ROOT)/src/sim.c $(ROOT)/include/baja/sim.h $(FORGE68)/tools/ngasset.py $(ROOT)/assets/manifest.json $(wildcard $(ROOT)/assets/source/*.png)
 	@mkdir -p $(GEN)
 	$(PYTHON) $(ROOT)/tools/build_assets.py --from-sheets
 	@$(PYTHON) $(ROOT)/tools/compile_cartridge.py > $(GEN)/asset_compile.json
 	@touch $@
 
-# Samples and the V-ROM, then the songs and tables the driver includes, then
-# the driver itself.  The assembler resolves the include from its working
-# directory, which is where ngsong.py writes songdata.s.
-$(AUDIO)/gen/audio_report.json: $(ROOT)/tools/make_audio.py $(FORGE68)/tools/ngaudio.py
+# Generate the complete V-ROM and the Z80 address tables in one pass.
+AUDIO_INPUTS := $(addprefix $(ROOT)/tools/,make_audio.py ngsong.py voices.py race_sfx.py) $(FORGE68)/tools/ngaudio.py \
+	$(addprefix $(ROOT)/assets/voice/,max.wav cruz.wav lets_go.wav first.wav second.wav third.wav fourth.wav)
+AUDIO_OUTPUTS := $(AUDIO)/songdata.s $(AUDIO)/gen/v1.bin $(AUDIO)/gen/v2.bin $(AUDIO)/gen/audio_report.json
+# A missing member invalidates the whole set even with parallel GNU make 3.81.
+ifneq ($(words $(wildcard $(AUDIO_OUTPUTS))),$(words $(AUDIO_OUTPUTS)))
+.PHONY: rebuild-audio
+AUDIO_INPUTS += rebuild-audio
+endif
+
+$(AUDIO)/gen/audio_report.json: $(AUDIO_INPUTS)
 	$(PYTHON) $(ROOT)/tools/make_audio.py
 
-$(AUDIO)/songdata.s: $(ROOT)/tools/ngsong.py $(AUDIO)/gen/audio_report.json
-	$(PYTHON) $(ROOT)/tools/ngsong.py
+$(AUDIO)/songdata.s $(AUDIO)/gen/v1.bin $(AUDIO)/gen/v2.bin: $(AUDIO)/gen/audio_report.json
+	@test -f $@
 
 $(AUDIO)/m1.bin: $(ROOT)/native/audio/driver.s $(AUDIO)/songdata.s
 	@mkdir -p $(AUDIO)/z80
@@ -274,7 +281,7 @@ $(TARGET_ELF): $(TARGET_CRT) $(TARGET_OBJECTS) $(ROOT)/native/link.ld
 $(TARGET_RAW): $(TARGET_ELF)
 	$(M68K_OBJCOPY) -O binary -S $< $@
 
-$(ROM_ZIP): $(TARGET_RAW) $(AUDIO)/m1.bin $(GEN)/.compiled $(ROOT)/tools/pack_tour.py
+$(ROM_ZIP): $(TARGET_RAW) $(AUDIO)/m1.bin $(AUDIO_OUTPUTS) $(GEN)/.compiled $(ROOT)/tools/pack_tour.py
 	$(PYTHON) $(ROOT)/tools/pack_tour.py $(TARGET_RAW) $(GEN) $(AUDIO) $@
 
 -include $(BUILD)/host/game/test_race_render.d $(HOST_OBJECTS:.o=.d) $(TARGET_OBJECTS:.o=.d)

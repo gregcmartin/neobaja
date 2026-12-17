@@ -16,6 +16,7 @@ and Right pick a driver. Press 1 to confirm.
   X          Brake. Tap while turning to slide, straighten for a turbo.
   C          Boost with the gas held when the charge bar is full.
   1          Pause or resume. While paused, X retries and Up opens setup.
+  Left/Right while paused     Set music to Off, Low, Mid or High.
   Esc        Exit goneo.
 
 After the flag press Z for the next stage, 1 to retry or X to change setup.

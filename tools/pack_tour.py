@@ -18,7 +18,7 @@ def pack(program: Path, graphics: Path, audio: Path, dest: Path):
         's1': ((graphics / 's1.bin').read_bytes(), MIB // 8),
         'm1': ((audio / 'm1.bin').read_bytes(), MIB // 8),
         'v1': ((audio / 'gen/v1.bin').read_bytes(), 2 * MIB),
-        'v2': (b'', 2 * MIB),
+        'v2': ((audio / 'gen/v2.bin').read_bytes(), 2 * MIB),
         'c1': ((graphics / 'c1.bin').read_bytes(), 4 * MIB),
         'c2': ((graphics / 'c2.bin').read_bytes(), 4 * MIB),
     }

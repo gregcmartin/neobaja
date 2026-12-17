@@ -333,7 +333,7 @@ static void queue_item(BajanewGame *game, const NgSpriteFrame *frame, int16_t x,
     items[at].flags = flags;
     items[at].priority = ((frame->palette >= 5 && frame->palette <= 7) ||
                           frame->palette == 52 || frame->palette == 53 || frame->palette == 109)
-                         ? 0 : frame->palette == 25 ? 2 : 1;
+                         ? 0 : (frame->palette == 25 || frame->palette == 111) ? 2 : 1;
     ++game->item_count;
 }
 
@@ -428,7 +428,11 @@ static void queue_world_sprite(BajanewGame *game, const BajanewSpriteDef *def,
      * rows must shrink by the same fraction, and that fraction is the whole of
      * zoom_y regardless of how many tile rows the frame has. */
     zoom_y = ((zoom_x + 1) << 4) - 1;
-    queue_item(game, def->frame, projection->screen_x, projection->ground_y,
+    const NgSpriteFrame *frame = def->frame;
+    if (frame == ng_asset_flag_frames || frame == ng_asset_beacon_frames ||
+        frame == ng_asset_crowd_big_frames)
+        frame += (game->frame >> 2) & 3U;
+    queue_item(game, frame, projection->screen_x, projection->ground_y,
                projection->depth, (uint8_t)zoom_x, (uint8_t)zoom_y, flags);
 }
 
@@ -468,8 +472,7 @@ static void draw_backdrop(BajanewGame *game, const BajaView *view, const BajaRoa
     int16_t ground_y = bajanew_ground_y;
     /* Follow the land beyond the shoulder. Distant clouds move only with
      * heading. One near-horizon pixel passes every 5 1/3 metres. */
-    int16_t travel = game->sim.stage == BAJA_ENSENADA ? 0 :
-        (int16_t)((game->sim.player_s >> 19) + (game->sim.player_s >> 20));
+    int16_t travel = (int16_t)((game->sim.player_s >> 19) + (game->sim.player_s >> 20));
     int16_t needed = 0;
     uint8_t b;
     game->sky_pan = approach_pan(game->sky_pan, (int16_t)(offset / 2), bajanew_sky_pan);
@@ -479,6 +482,8 @@ static void draw_backdrop(BajanewGame *game, const BajaView *view, const BajaRoa
     game->strip_words += ng_strip_place(&game->sky,
         (int16_t)(game->sky_pan - bajanew_backdrop_origin_x), 0, 0xffU);
     mark_layer(game, &game->sky, 0);
+    if ((game->frame & 3U) == 0 && !(game->sim.stage & 1U))
+        bajanew_glint(game->sim.stage, (uint8_t)((game->frame >> 2) & 7U));
     game->strip_words += ng_strip_place(&game->coast,
         (int16_t)(game->sky_pan - bajanew_backdrop_origin_x - travel), 48, 0xffU);
     mark_layer(game, &game->coast, 48);
@@ -505,20 +510,30 @@ static void draw_backdrop(BajanewGame *game, const BajaView *view, const BajaRoa
     mark_layer(game, &game->ground, ground_y);
 }
 
-/* The support helicopter patrols the coast above the horizon: it drifts
- * across the sky and back, bobbing a little, and pans with the sky.  It is
- * the farthest thing in the scene, so it is queued at the far end. */
-static void draw_helicopter(BajanewGame *game)
+/* Stage flyovers share the same three sky columns. Shift animation rates
+ * per aircraft and keep the rotor fast as the ground scrolls past. */
+static void draw_flyover(BajanewGame *game)
 {
+    static const NgSpriteFrame *const flights[BAJA_STAGE_COUNT] = {
+        [BAJA_ENSENADA] = ng_asset_helicopter_frames,
+        [BAJA_OJOS_NEGROS] = ng_asset_searchlight_frames,
+        [BAJA_SAN_FELIPE] = ng_asset_hawks_frames
+    };
+    uint8_t stage = game->sim.stage;
+    const NgSpriteFrame *flight = flights[stage];
+    if (!flight) return;
     uint32_t t = game->sim.race_frames >> 1;
-    int16_t sweep = (int16_t)((t >> 1) & 0x3ffU);           /* 0..1023 */
-    int16_t x;
-    int16_t y;
-    if (sweep >= 512) sweep = (int16_t)(1023 - sweep);       /* triangle */
-    x = (int16_t)(20 + ((sweep * 280) >> 9) + game->sky_pan);
-    y = (int16_t)(42 + (int16_t)(((t >> 4) & 7U) < 4U ? ((t >> 4) & 3U) : 3 - ((t >> 4) & 3U)));
-    queue_item(game, &ng_asset_helicopter_frames[0], x, y, 0xfffeU, 0x0fU, 0xffU,
-               (uint8_t)((t & 0x400U) ? NG_RENDER_FLIP_X : 0U));
+    uint16_t sweep = (uint16_t)((t >> 1) & 1023U);
+    uint8_t flip = (uint8_t)(sweep >= 512);
+    uint8_t frame = (uint8_t)(t & 3U);
+    if (flip) sweep = (uint16_t)(1023 - sweep);
+    if (stage == BAJA_OJOS_NEGROS) frame = (uint8_t)((t >> 1) & 7U);
+    if (stage == BAJA_SAN_FELIPE) frame = (uint8_t)((t >> 2) & 7U);
+    int16_t x = (int16_t)(20 + (((uint32_t)sweep * 280) >> 9) + game->sky_pan);
+    int16_t y = (int16_t)(40 + ((t >> 4) & 3U));
+    if (t & 64U) y = (int16_t)(83 - y);
+    queue_item(game, &flight[frame], x, y, 0xfffeU, 15, 255,
+               flip ? NG_RENDER_FLIP_X : 0);
 }
 
 /* The sun hangs over the coast between the position and time readouts,
@@ -749,7 +764,8 @@ static void draw_rivals(BajanewGame *game, const BajaView *view, const BajaRoadB
         def = rival_lod(i, (uint16_t)pixels);
         queue_world_sprite(game, def, &projection, 0U);
         if (pixels >= 32U && rival->speed > BAJA_FP_ONE / 4 && !game->sim.paused) {
-            uint8_t plume = (uint8_t)((game->frame / 3 + i) % 3U);
+            uint16_t tick = (uint16_t)(divide_by_three((uint16_t)game->frame) + i);
+            uint8_t plume = (uint8_t)(tick - divide_by_three(tick)*3);
             uint8_t z = pixels > 64 ? 12 : 7;
             queue_item(game, &ng_asset_plume_frames[plume], projection.screen_x,
                        (int16_t)(projection.ground_y + 4), (uint16_t)(projection.depth + 1),
@@ -777,9 +793,12 @@ static void draw_player(BajanewGame *game, const BajaView *view)
         pose += 20;
     else if ((sim->boost_timer || sim->exit_boost) && (sim->previous_input & BAJA_INPUT_THROTTLE))
         pose += 40;
-    place(game, &ng_asset_player_frames[pose + wheels * 5], x, y, 15, 255, 0);
+    const NgSpriteFrame *livery = sim->driver == BAJA_DRIVER_MAX ?
+        ng_asset_player_frames : ng_asset_cruz_buggy_frames;
+    place(game, &livery[pose + wheels * 5], x, y, 15, 255, 0);
     if (sim->speed > BAJA_FP_ONE / 7 && !sim->air_timer) {
-        uint8_t frame = (uint8_t)((game->frame >> 1) % 3U);
+        uint16_t tick = (uint16_t)(game->frame >> 1);
+        uint8_t frame = (uint8_t)(tick - divide_by_three(tick)*3);
         int16_t shift = (int16_t)(x - (sim->slide ? lean * 2 : lean));
         uint8_t z = sim->speed > BAJA_FP_ONE / 2 ? 12 : 8;
         uint8_t zy = (uint8_t)(z * 16 + 15);
@@ -791,11 +810,13 @@ static void draw_player(BajanewGame *game, const BajaView *view)
                   215, 15, 255, NG_RENDER_FLIP_X);
         } else {
             place(game, &ng_asset_plume_frames[frame], (int16_t)(shift - 51), 215, z, zy, 0);
-            place(game, &ng_asset_plume_frames[(frame + 1) % 3], (int16_t)(shift + 51), 216,
+            place(game, &ng_asset_plume_frames[frame == 2 ? 0 : frame + 1], (int16_t)(shift + 51), 216,
                   z, zy, NG_RENDER_FLIP_X);
         }
     }
-    place(game, &ng_asset_shadow_frames[0], x, PLAYER_GROUND_Y, sim->air_timer ? 12 : 15, 255, 0);
+    uint8_t shadow = (sim->air_timer || pose < 20) ? 0 :
+        (uint8_t)((pose >= 40 ? 5 : 1) + (game->frame & 3U));
+    place(game, &ng_asset_shadow_frames[shadow], x, PLAYER_GROUND_Y, sim->air_timer ? 12 : 15, 255, 0);
 }
 
 /* The chosen racer stands full height; the other one steps back.  A frame's
@@ -837,7 +858,12 @@ static void panel(BajanewGame *game, int16_t first, int16_t last)
 {
     int16_t y;
     rule(game, 7, first, 26, 0xf00);
-    for (y = first + 1; y < last; ++y) rule(game, 7, y, 26, PANEL + ' ');
+    for (y = first + 1; y < last; ++y) {
+        rule(game, 8, y, 24, PANEL + ' ');
+        uint16_t *row = fix_row(game, y);
+        row[7] = 0xf04;
+        row[32] = 0xf05;
+    }
     rule(game, 7, last, 26, 0xf01);
     rule(game, 7, first, 4, 0xf03);
     rule(game, 29, first, 4, 0xf03);
@@ -896,7 +922,7 @@ static void draw_hud(BajanewGame *game)
             }
         }
     }
-    put_text(game, 1, 3, PANEL, " POSITION ");
+    put_art(game, 1, 3, 10, 1, 0x3a0);
     format_uint(text, sim->position, 1, 1);
     put_big(game, 1, 4, BIG_AMBER, text);
     put_text(game, 3, 5, 0, "/4");
@@ -927,10 +953,10 @@ static void draw_hud(BajanewGame *game)
             put_text(game, 9, 7, PANEL, "M");
         }
     }
-    put_text(game, 17, 3, PANEL, " TIME ");
+    put_art(game, 17, 3, 6, 1, 0x3aa);
     format_time(text, sim->race_frames);
     put_big(game, 13, 4, BIG_IVORY, text);
-    put_text(game, 30, 3, PANEL, " BEST LEG");
+    put_art(game, 29, 3, 10, 1, 0x3b0);
     if (game->best_frames[sim->stage]) {
         format_time(text, game->best_frames[sim->stage]);
         put_text(game, 32, 4, SHADE_GREEN, text);
@@ -995,11 +1021,15 @@ static void draw_hud(BajanewGame *game)
     else if (sim->race_frames < 42 && sim->phase == BAJA_PHASE_RACING)
         put_text(game, 17, 7, CYAN, " GO!  ");
     if (sim->paused) {
-        panel(game, 10, 19);
-        put_text(game, 14, 12, GOLD, "RACE PAUSED");
-        put_text(game, 12, 14, PANEL, "START    RESUME");
-        put_text(game, 12, 16, PANEL, "B        RETRY");
-        put_text(game, 12, 18, PANEL, "UP       COURSES");
+        static const char *const mixes[] = {"OFF", "LOW", "MID", "HIGH"};
+        /* Keep the panel clear of the cached instrument rows at 21..27. */
+        panel(game, 8, 20);
+        put_text(game, 14, 10, GOLD, "RACE PAUSED");
+        put_text(game, 12, 12, PANEL, "START    RESUME");
+        put_text(game, 12, 14, PANEL, "B        RETRY");
+        put_text(game, 12, 16, PANEL, "UP       COURSES");
+        put_text(game, 12, 18, CYAN, "MUSIC  <       >");
+        put_text(game, 22, 18, GOLD, mixes[game->music_mix]);
     }
 }
 
@@ -1033,8 +1063,15 @@ static void draw_race(BajanewGame *game, uint8_t with_actors)
     STAGE(7);
     if (with_actors) {
         draw_scenery(game, &view, bands, with_actors);
+        /* The burst is optional. Reserve the car and gate columns first. */
+        if (game->impact_time) {
+            int16_t x = (int16_t)(view.player_x + (game->impact_left ? -66 : 66));
+            queue_item(game, &ng_asset_impact_frames[8-game->impact_time], x,
+                       PLAYER_GROUND_Y-45, 0, 15, 255,
+                       game->impact_left ? NG_RENDER_FLIP_X : 0U);
+        }
         if (game->sim.stage == BAJA_ENSENADA) draw_sun(game);
-        if (game->sim.stage != BAJA_OJOS_NEGROS) draw_helicopter(game);
+        draw_flyover(game);
     }
     STAGE(8);
     draw_items(game);
@@ -1067,6 +1104,15 @@ static void put_tour_time(BajanewGame *game, uint8_t row, uint32_t total)
     put_text(game, 23, row, CYAN, text);
 }
 
+/* Idle portrait motion is independent of either controller. */
+static uint8_t portrait_frame(uint8_t tick)
+{
+    static const uint8_t shine[] = {2,3,4,3,2};
+    if (tick < 5) return shine[tick];
+    if ((tick >= 41 && tick < 44) || (tick >= 154 && tick < 157)) return 1;
+    return 0;
+}
+
 static void draw_frame(BajanewGame *game)
 {
     const BajaSim *sim = &game->sim;
@@ -1094,12 +1140,12 @@ static void draw_frame(BajanewGame *game)
         place(game, &ng_asset_splash_frames[0], 0, 0, 0x0fU, 0xffU, 0U);
         break;
     case BAJA_PHASE_TITLE: {
-        /* A separate title tableau. Only the wheel, gravel and prompt
-         * cycle here. No steering, throttle or race progression. */
+        /* The title tableau has no steering, throttle or race progression. */
+        uint8_t sweep = (uint8_t)(game->frame & 127U);
         uint8_t dust = (uint8_t)((game->frame >> 1) & 7);
-        place(game, ng_asset_driver_max_frames, 47, 209, 14, 239, 0);
-        place(game, ng_asset_driver_cruz_frames, 273, 209, 14, 239, 0);
-        place(game, ng_asset_logo_frames, 154, 0, 14, 223, 0);
+        place(game, ng_asset_driver_max_frames + portrait_frame(game->frame), 47, 209, 14, 239, 0);
+        place(game, ng_asset_driver_cruz_frames + portrait_frame(game->frame+67), 273, 209, 14, 239, 0);
+        place(game, &ng_asset_logo_frames[sweep <= 22 ? sweep : 0], 154, 0, 14, 223, 0);
         place(game, &ng_asset_player_frames[5 * (dust & 3)], 160, 195, 14, 239, 0);
         place(game, &ng_asset_spray_frames[dust], 100, 197, 15, 255, 0);
         place(game, &ng_asset_spray_frames[(dust+3)&7], 220, 197, 15, 255, NG_RENDER_FLIP_X);
@@ -1140,8 +1186,10 @@ static void draw_frame(BajanewGame *game)
          * road and portraits. Otherwise the old name lingers for a field. */
         flush_fix(game);
         draw_race(game, 0);
-        draw_driver(game, &ng_asset_driver_max_frames[0], 84, is_max);
-        draw_driver(game, &ng_asset_driver_cruz_frames[0], 236, (uint8_t)!is_max);
+        draw_driver(game, ng_asset_driver_max_frames + portrait_frame(game->frame), 84, is_max);
+        draw_driver(game, ng_asset_driver_cruz_frames + portrait_frame(game->frame+67), 236, (uint8_t)!is_max);
+        place(game, &ng_asset_panel_frames[is_max], 84, 44, 15, 255, 0);
+        place(game, &ng_asset_panel_frames[3 - is_max], 236, 44, 15, 255, 0);
         break;
     }
     case BAJA_PHASE_COUNTDOWN: {
@@ -1157,9 +1205,7 @@ static void draw_frame(BajanewGame *game)
             lights[18+i] = (uint16_t)(0xf30U + (sim->launch ? 3 : window ? 2 :
                          sim->phase_frame >= (uint32_t)i*32 ? 1 : 0));
         }
-        put_text(game, 18, 13, PANEL, "     ");
-        put_text(game, 18, 14, PANEL, "     ");
-        put_big(game, 19, 13, BIG_AMBER, remaining == 3 ? "3" : remaining == 2 ? "2" : "1");
+        put_art(game, 17, 13, 6, 5, (uint16_t)(0x340 + (remaining - 1) * 30));
         break;
     }
     case BAJA_PHASE_RACING:
@@ -1171,8 +1217,9 @@ static void draw_frame(BajanewGame *game)
         uint8_t final = (uint8_t)(sim->stage == BAJA_STAGE_COUNT - 1);
         draw_race(game, 0);
         panel(game, 4, 28);
-        put_art(game, 3, 5, 3, 2, 0xf68);
-        put_art(game, 34, 5, 3, 2, 0xf6e);
+        uint8_t medal = (uint8_t)((sim->position-1)*8 + ((sim->phase_frame >> 3) & 7));
+        place(game, &ng_asset_cup_frames[medal], 0, 19, 15, 255, 0);
+        place(game, &ng_asset_medal_frames[medal], 264, 19, 15, 255, 0);
         put_text(game, 9, 6, GOLD, stage_names[sim->stage]);
         put_text(game, 9, 8, PANEL, sim->driver ? "CRUZ" : "MAX");
         put_text(game, 17, 8, sim->position == 1 ? GOLD : CYAN,
@@ -1312,10 +1359,12 @@ void bajanew_game_init(BajanewGame *game)
     game->item_count = 0;
     game->strip_words = 0;
     game->scenery_cursor = 0;
+    game->impact_left = game->impact_time = 0;
     game->message_kind = 0;
     game->message_timer = 0;
     game->audio_engine_step = 0;
-    game->audio_music = 0;
+    game->audio_load = game->audio_paused = 0;
+    game->music_mix = game->audio_mix = 2;
     game->audio_pending = 0;
     game->charged = game->last_driver = 0;
     game->audio_phase = 0xffU;
@@ -1351,27 +1400,16 @@ void bajanew_game_init(BajanewGame *game)
 
 /* ----------------------------------------------------------------- sound -- */
 
-/* Driver command bytes; see native/audio/driver.s. */
-#define AUDIO_FX_CONTACT 0x10U
-#define AUDIO_FX_CRASH 0x11U
-#define AUDIO_FX_SKID 0x12U
-#define AUDIO_FX_LAND 0x13U
-#define AUDIO_FX_BEEP 0x14U
-#define AUDIO_FX_GO 0x15U
-#define AUDIO_FX_BOOST 0x16U
-#define AUDIO_FX_PASS 0x17U
-#define AUDIO_FX_WIN 0x18U
-#define AUDIO_FX_FINISH 0x19U
-#define AUDIO_FX_CHOOSE 0x1aU
-#define AUDIO_FX_READY 0x1bU
-#define AUDIO_MUSIC_STOP 0x20U
-#define AUDIO_MUSIC_ENSENADA 0x21U
-#define AUDIO_ENGINE_OFF 0x30U
-#define AUDIO_ENGINE_BASE 0x31U
-#define AUDIO_ENGINE_STEPS 63U
+/* Indices match tools/race_sfx.py. The sound latch carries one byte per
+ * draw, so keep simultaneous events until the Z80 has received each cue. */
+enum Effect {
+    CONTACT, CRASH, SLIDE, LAND, RED_LIGHT, LETS_GO, OVERDRIVE, PASS_RIGHT,
+    FIRST_PLACE, SECOND_PLACE, SAY_CRUZ, READY, SAY_MAX, BRUSH, GATE, DRIFT, PASS_LEFT, SHIFT,
+    JUMP, GRAVEL, BRAKE, LAUNCH, PAUSE, RESUME, DRAFT, STAGE_SELECT, CLUTCH, SAND,
+    THIRD_PLACE, FOURTH_PLACE
+};
+#define CUE(n) (1UL << (n))
 
-/* Engine pitch from the simulation: revs climb through each gear and drop at
- * the shift, flare in the air, and wobble on rough ground. */
 static uint8_t engine_step(const BajanewGame *game)
 {
     const BajaSim *sim = &game->sim;
@@ -1379,78 +1417,183 @@ static uint8_t engine_step(const BajanewGame *game)
     if (sim->phase == BAJA_PHASE_COUNTDOWN && (sim->previous_input & BAJA_INPUT_THROTTLE))
         return (uint8_t)((sim->launch ? 39 : 23) + (game->frame & 3U));
     if (sim->speed < BAJA_FP_ONE / 40) return 3U;
-    step = 8U + (uint32_t)(sim->gear - 1U) * 3U + ((revs(sim) * 34U) >> 8);
-    if (sim->boost_timer || sim->exit_boost) step += 6U;
-    if (sim->air_timer > 0U) step += 8U;
+    /* Closer ratios in the top gears. Leave headroom for wheelspin. */
+    if (sim->gear == 5 && sim->speed >= (3 * BAJA_FP_ONE + 4) / 5)
+        step = 34U + (((uint32_t)(sim->speed - (3 * BAJA_FP_ONE + 4) / 5) * 5U) >> 12);
+    else
+        step = 6U + (sim->gear - 1U) * 6U + ((revs(sim) * (39U - sim->gear * 3U)) >> 8);
+    if (sim->boost_timer || sim->exit_boost) step += 3U;
+    if (sim->air_timer) step += 10U;
     if (sim->surface == BAJA_SURFACE_DIRT && ((game->frame >> 2) & 1U)) step += 2U;
-    if (step > AUDIO_ENGINE_STEPS - 1U) step = AUDIO_ENGINE_STEPS - 1U;
-    return (uint8_t)step;
+    return step > 62U ? 62U : (uint8_t)step;
+}
+
+static void announce_driver(BajanewGame *game)
+{
+    /* A quick change of mind supersedes a name still waiting on the latch. */
+    game->audio_pending &= ~(CUE(SAY_MAX) | CUE(SAY_CRUZ));
+    game->last_driver = game->sim.driver;
+    game->audio_pending |= game->last_driver == BAJA_DRIVER_MAX ? CUE(SAY_MAX) : CUE(SAY_CRUZ);
+}
+
+static uint8_t audio_scene(BajanewGame *game)
+{
+    const BajaSim *sim = &game->sim;
+    uint8_t old = game->audio_phase;
+    game->audio_phase = sim->phase;
+    game->audio_pending = 0;
+    game->audio_paused = 0;
+    game->last_driver = sim->driver;
+    game->last_gear = sim->gear;
+    game->last_surface = game->last_air = game->last_brake = 0;
+    game->last_draft = game->last_slide = game->last_boost = 0;
+    game->last_split = game->draft_delay = game->road_delay = game->shift_delay = 0;
+    game->charged = sim->boost == BAJA_BOOST_FULL;
+    if (sim->phase != BAJA_PHASE_RACING) {
+        game->audio_engine_step = game->audio_load = 0;
+    }
+    switch (sim->phase) {
+    case BAJA_PHASE_SPLASH: return 0x25;
+    case BAJA_PHASE_TITLE: return 0x26;
+    case BAJA_PHASE_SELECT:
+        announce_driver(game);
+        return old == BAJA_PHASE_TITLE ? 0 : 0x26;
+    case BAJA_PHASE_COUNTDOWN:
+        game->audio_pending = CUE(RED_LIGHT);
+        return 0x27;
+    case BAJA_PHASE_RACING:
+        game->audio_pending = CUE(LETS_GO);
+        if (sim->perfect_start) {
+            game->audio_pending |= CUE(LAUNCH);
+            game->shift_delay = 22;
+        }
+        return (uint8_t)(0x21 + sim->stage);
+    case BAJA_PHASE_FINISHED:
+        game->audio_pending = sim->position == 1 ? CUE(FIRST_PLACE) :
+            sim->position == 2 ? CUE(SECOND_PLACE) : sim->position == 3 ?
+            CUE(THIRD_PLACE) : CUE(FOURTH_PLACE);
+        return sim->position == 1 ? 0x28 : 0x29;
+    }
+    return 0;
+}
+
+static uint32_t pass_sound(const BajaSim *sim)
+{
+    BajaFp nearest = 3 * BAJA_FP_ONE;
+    uint32_t cue = CUE(PASS_RIGHT);
+    uint8_t i;
+    for (i = 0; i < BAJA_RIVAL_COUNT; ++i) {
+        const BajaRival *r = &sim->rivals[i];
+        BajaFp gap = sim->player_s - r->s;
+        if (r->active && gap >= 0 && gap < nearest) {
+            cue = r->e < sim->player_e ? CUE(PASS_LEFT) : CUE(PASS_RIGHT);
+            nearest = gap;
+        }
+    }
+    return cue;
+}
+
+static void race_sounds(BajanewGame *game)
+{
+    const BajaSim *sim = &game->sim;
+    uint8_t brake = (sim->previous_input & BAJA_INPUT_BRAKE) != 0;
+    uint8_t boost = sim->boost_timer ? 2 : (sim->exit_boost ? 1 : 0);
+    uint32_t cues = 0;
+    if (game->road_delay) --game->road_delay;
+    if (game->draft_delay) --game->draft_delay;
+    if (game->shift_delay) --game->shift_delay;
+
+    /* The ground sounds share one voice. Give impacts a tail before
+     * allowing small stones or braking to take it back. */
+    if (sim->hazard_event == BAJA_HAZARD_SOLID) cues = CUE(CRASH);
+    else if (sim->collision_event) cues = CUE(CONTACT);
+    else if (sim->landing_event) cues = CUE(LAND);
+    else if (sim->hazard_event) cues = CUE(BRUSH);
+    else if (sim->air_timer && !game->last_air) cues = CUE(JUMP);
+    else if (sim->slide && !game->last_slide) cues = CUE(SLIDE);
+    else if (!game->road_delay && !sim->air_timer && sim->speed > BAJA_FP_ONE / 6) {
+        if (brake && !game->last_brake) cues = CUE(BRAKE);
+        else if (sim->surface && (!game->last_surface || sim->surface == BAJA_SURFACE_DIRT))
+            cues = sim->stage == BAJA_SAN_FELIPE ? CUE(SAND) : CUE(GRAVEL);
+    }
+    if (cues) game->road_delay = cues == CUE(CONTACT) || cues == CUE(BRAKE) ? 9 : 21;
+    if (boost && boost != game->last_boost) {
+        cues |= boost == 2 ? CUE(OVERDRIVE) : CUE(DRIFT);
+        game->shift_delay = boost == 2 ? 44 : 18;
+    } else if (sim->gear != game->last_gear && !game->shift_delay) {
+        cues |= sim->gear > game->last_gear ? CUE(SHIFT) : CUE(CLUTCH);
+        game->shift_delay = 6;
+    }
+    if (sim->pass_event) {
+        cues |= pass_sound(sim);
+        game->draft_delay = 30;
+    } else if (sim->drafting && !game->last_draft && !game->draft_delay) {
+        cues |= CUE(DRAFT);
+        game->draft_delay = 45;
+    }
+    if (!game->shift_delay) {
+        if (sim->boost == BAJA_BOOST_FULL && !game->charged) cues |= CUE(READY);
+        else if (sim->split_count > game->last_split) cues |= CUE(GATE);
+    }
+    game->charged = sim->boost == BAJA_BOOST_FULL;
+    game->last_gear = sim->gear;
+    game->last_split = sim->split_count;
+    game->last_slide = sim->slide;
+    game->last_boost = boost;
+    game->last_draft = sim->drafting;
+    game->last_surface = sim->surface;
+    game->last_air = sim->air_timer != 0;
+    game->last_brake = brake;
+    game->audio_pending |= cues;
 }
 
 uint8_t bajanew_game_audio(BajanewGame *game)
 {
     const BajaSim *sim = &game->sim;
-    uint8_t phase = sim->phase;
-    uint8_t want_engine;
-
-    /* One pending bit per ADPCM-A cue. Impacts take priority and the
-     * other cues drain on subsequent ticks without losing simultaneous FX. */
-    if (sim->slide && !game->last_slide) game->audio_pending |= 1U << 2;
-    if ((sim->boost_timer || sim->exit_boost) && !game->last_boost) game->audio_pending |= 1U << 6;
-    if (sim->pass_event) game->audio_pending |= 1U << 7;
-    if (sim->driver != game->last_driver) game->audio_pending |= 1U << 10;
-    if (sim->boost == BAJA_BOOST_FULL && !game->charged) game->audio_pending |= 1U << 11;
-    game->charged = sim->boost == BAJA_BOOST_FULL;
-    game->last_driver = sim->driver;
-    game->last_slide = sim->slide;
-    game->last_boost = sim->boost_timer || sim->exit_boost;
-    if (sim->hazard_event == BAJA_HAZARD_SOLID) game->audio_pending |= 1U << 1;
-    else if (sim->hazard_event) game->audio_pending |= 1U << 2;
-    if (sim->collision_event) game->audio_pending |= 1U;
-    if (sim->landing_event) game->audio_pending |= 1U << 3;
-    if (phase == BAJA_PHASE_COUNTDOWN) {
+    if (game->audio_phase != sim->phase) {
+        uint8_t command = audio_scene(game);
+        if (command) return command;
+    } else if (sim->phase == BAJA_PHASE_RACING) {
+        if (sim->paused != game->audio_paused) {
+            game->audio_paused = sim->paused;
+            game->audio_engine_step = game->audio_load = 0;
+            game->audio_pending = sim->paused ? CUE(PAUSE) : CUE(RESUME);
+            return sim->paused ? 0x2a : 0x2b;
+        }
+        if (game->music_mix != game->audio_mix) {
+            game->audio_mix = game->music_mix;
+            return (uint8_t)(0x0c + game->audio_mix);
+        }
+        if (!sim->paused) race_sounds(game);
+    } else if (sim->phase == BAJA_PHASE_COUNTDOWN) {
         uint32_t f = sim->phase_frame;
-        if (f < 2U || (f >= 60U && f < 62U) || (f >= 120U && f < 122U))
-            game->audio_pending |= 1U << 4;
-    }
-    if (phase != game->audio_phase) {
-        game->audio_phase = phase;
-        if (phase == BAJA_PHASE_RACING) game->audio_pending |= 1U << 5;
-        if (phase == BAJA_PHASE_SELECT) game->audio_pending |= 1U << 10;
-        if (phase == BAJA_PHASE_FINISHED)
-            game->audio_pending = sim->position == 1 ? 1U << 8 : 1U << 9;
-    }
-    if (game->audio_pending) {
-        uint16_t mask = 1;
-        uint8_t command = AUDIO_FX_CONTACT;
-        while (!(game->audio_pending & mask)) {
-            mask <<= 1;
-            ++command;
-        }
-        game->audio_pending &= (uint16_t)~mask;
-        return command;
+        if ((f >= 60 && f < 62) || (f >= 120 && f < 122))
+            game->audio_pending |= CUE(RED_LIGHT);
+    } else if (sim->phase == BAJA_PHASE_SELECT && game->last_driver != sim->driver) {
+        announce_driver(game);
     }
 
-    /* Music from the moment the cartridge is up; the engine from the
-     * countdown to the flag. */
-    if (!game->audio_music ||
-        (phase == BAJA_PHASE_COUNTDOWN && game->audio_music != sim->stage + 1U)) {
-        game->audio_music = (uint8_t)(sim->stage + 1U);
-        return (uint8_t)(AUDIO_MUSIC_ENSENADA + sim->stage);
+    if (game->audio_pending) {
+        uint32_t mask = game->audio_pending;
+        uint8_t index = 0;
+        if (!(mask & 0xffffU)) { index = 16; mask >>= 16; }
+        while (!(mask & 1U)) { mask >>= 1; ++index; }
+        game->audio_pending &= game->audio_pending - 1U;
+        return (uint8_t)(index < 16 ? 0x10 + index : 0x60 + index);
     }
-    want_engine = (uint8_t)(phase == BAJA_PHASE_COUNTDOWN || (phase == BAJA_PHASE_RACING && !sim->paused));
-    if (!want_engine) {
-        if (game->audio_engine_step != 0U) {
-            game->audio_engine_step = 0;
-            return AUDIO_ENGINE_OFF;
+    if (!sim->paused && (sim->phase == BAJA_PHASE_COUNTDOWN || sim->phase == BAJA_PHASE_RACING)) {
+        uint8_t load = sim->air_timer ? 0x2f : (sim->boost_timer || sim->exit_boost) ? 0x2e :
+            (sim->previous_input & BAJA_INPUT_THROTTLE) && !(sim->previous_input & BAJA_INPUT_BRAKE)
+            ? 0x2d : 0x2c;
+        uint8_t step;
+        if (load != game->audio_load) {
+            game->audio_load = load;
+            return load;
         }
-        return 0;
-    }
-    {
-        uint8_t step = (uint8_t)(engine_step(game) + 1U);
+        step = (uint8_t)(engine_step(game) + 1U);
         if (step != game->audio_engine_step) {
             game->audio_engine_step = step;
-            return (uint8_t)(AUDIO_ENGINE_BASE + step - 1U);
+            return (uint8_t)(0x30 + step);
         }
     }
     return 0;
@@ -1477,7 +1620,8 @@ static void change_course(BajanewGame *game)
     if (game->loaded_stage == BAJA_OJOS_NEGROS || game->sim.stage == BAJA_OJOS_NEGROS)
         bajanew_set_moonlight(game->sim.stage == BAJA_OJOS_NEGROS);
     game->loaded_stage = game->sim.stage;
-    game->audio_pending |= 1U << 10;
+    bajanew_dust_palette(game->loaded_stage);
+    game->audio_pending |= CUE(STAGE_SELECT);
     game->sky_pan = game->ground_pan = 0;
     game->scenery_cursor = 0;
     for (i = 0; i < 3; ++i) {
@@ -1492,14 +1636,21 @@ static void change_course(BajanewGame *game)
 
 void bajanew_game_tick(BajanewGame *game, NgPad pad)
 {
-    uint8_t was_racing, was_paused;
+    uint8_t was_racing, was_paused, old_mix;
     if (game->initialized == 0U) return;
     STAGE(1);
+    old_mix = game->music_mix;
     was_paused = game->sim.paused;
     was_racing = (uint8_t)(game->sim.phase == BAJA_PHASE_RACING);
     {
+        BajaFp prior_e = game->sim.player_e;
         uint8_t input = map_input(pad);
         uint8_t step, impact = 0, hit = 0, pass = 0, landed = 0;
+        if (was_paused && !(input & (BAJA_INPUT_UP | BAJA_INPUT_BRAKE | BAJA_INPUT_START))) {
+            uint8_t edge = input & (uint8_t)~game->sim.previous_input;
+            if (edge & BAJA_INPUT_LEFT) game->music_mix = (old_mix + 3U) & 3U;
+            else if (edge & BAJA_INPUT_RIGHT) game->music_mix = (old_mix + 1U) & 3U;
+        }
         for (step = 0; step < BAJANEW_SIM_STEPS_PER_FRAME; ++step) {
             baja_sim_step(&game->sim, input);
             impact |= game->sim.hazard_event;
@@ -1508,6 +1659,11 @@ void bajanew_game_tick(BajanewGame *game, NgPad pad)
             landed |= game->sim.landing_event;
         }
         /* A sound or flash on the first physics step must survive the second. */
+        if (game->sim.phase != BAJA_PHASE_RACING) game->impact_time = 0;
+        else if (hit || impact == BAJA_HAZARD_SOLID) {
+            game->impact_time = 8;
+            game->impact_left = game->sim.player_e > prior_e;
+        } else if (game->impact_time && !game->sim.paused) --game->impact_time;
         game->sim.hazard_event = impact;
         game->sim.collision_event = hit;
         game->sim.pass_event = pass;
@@ -1537,7 +1693,7 @@ void bajanew_game_tick(BajanewGame *game, NgPad pad)
         (was_paused || game->sim.paused)) {
         /* The pause card uses FIX alone. The world in VRAM stays intact
          * while the board opens and closes, including the frame underneath. */
-        if (was_paused != game->sim.paused) {
+        if (was_paused != game->sim.paused || old_mix != game->music_mix) {
             clear_next(game);
             draw_hud(game);
             flush_fix(game);
